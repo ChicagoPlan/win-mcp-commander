@@ -1,0 +1,53 @@
+Win_MCP_Commander - local edition (Claude Desktop only)
+
+What it does
+  Lets Claude Desktop run .bat/.ps1 files, list and read files, move files to a recoverable trash, and take screenshots on this PC.
+  Nothing is sent to any server. There is no login, no key and no tunnel. It works with the Claude Desktop app only
+  (not with Claude on the web or phone).
+
+Install (once)
+  1. Unzip this folder to a place you keep (example: C:\AI\Win_MCP_Commander). Do not unzip into a temporary folder.
+  2. Double-click local_install.bat. It downloads node.exe from nodejs.org and adds one entry to Claude Desktop's settings
+     (your other settings are kept, a backup copy is made first).
+  3. Quit Claude Desktop completely (tray icon > Quit) and start it again.
+
+Remove
+  Double-click local_uninstall.bat, restart Claude Desktop, delete the folder.
+
+Which folders can Claude reach?
+  Every drive, except a small protected set: Windows folders, Program Files, ProgramData, your AppData folder, .ssh and similar
+  credential folders, the recycle bin, and this install folder. You are responsible for protecting your own private folders:
+  open commander.config.json and add them to "denyRoots", for example:
+    "denyRoots": ["D:\\Private", "C:\\Users\\you\\Documents\\Taxes"]
+  Deny always wins over allow. Restart Claude Desktop after editing.
+
+Important limits
+  - A script that Claude runs with commander_run can do whatever your Windows account can do. The folder rules limit the file tools
+    and where scripts may start from; they are not a sandbox. Read what Claude plans to run.
+  - Deleting, moving, renaming and killing programs need your explicit confirmation in the chat.
+  - Deleted files go to a trash folder inside the data folder and can be restored.
+
+
+v0.6.0 additions
+- protect_folders.bat : Explorer-style folder tree with a checkbox per folder. Checked folders (and everything
+  below them) are blocked for Claude. Gray folders are default-protected and cannot be unchecked.
+  Saving applies immediately: NO restart of Claude Desktop and NO PC reboot.
+- Shell/core: Claude Desktop starts run_local.mjs (shell), which starts the core (app\mcp). update.bat installs a
+  signed core update; the shell swaps it in live between requests, watches it for 45 s and rolls back
+  automatically if it fails. Updates stay disabled until a public key is placed in update_keys\.
+- Reinstall (local_install.bat) is only needed when the shell itself changes.
+
+v0.6.1: tray icon (bottom right of the taskbar). tray_start.vbs starts it; right-click menu: folder settings,
+update check, logs, quit. tray_autostart_on.bat / tray_autostart_off.bat control start at logon (off by default).
+
+v0.6.2: UI language. Default English; Korean supported. Tray icon > Language (English / 한국어), or set
+"language": "en" | "ko" in commander.config.json. Applies to the tray menu and the blocked-folders window.
+
+Simple policy (v0.8.0)
+Everything outside the blocked folders (tray icon -> "Blocked folders...") can be read, written, copied and created without asking.
+Only deleting (move to the Commander trash, restorable), moving, renaming and force-stopping jobs need the owner's confirmation in chat.
+Files named __KEY__* are never readable or writable by Claude. Every change is logged to data\approvals-log.jsonl.
+Tools: commander_write, commander_read, commander_copy, commander_mkdir (plus the earlier ones).
+
+v0.9.0: all program messages, tool descriptions and job verdicts are now in English (core 0.7.0). New trash folders are
+named "trash" (existing Korean-named trash folders keep working). Build banner shows "+uncommitted" if built from uncommitted files.

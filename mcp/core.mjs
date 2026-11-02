@@ -1,0 +1,687 @@
+// Win_MCP_Commander core logic - no third-party packages (Node built-ins only).
+// - Every request is an independent job. Jobs with the same lock name run in order; the rest run concurrently.
+// - Every call carries a session name; a session can only see and kill its own jobs.
+// - Delete moves to the commander's own trash (restorable); high-risk actions need confirmed=true.
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { spawn, spawnSync } from 'node:child_process';
+
+const isWin = process.platform === 'win32';
+const norm = (p) => (isWin ? p.toLowerCase() : p);
+const pad = (n) => String(n).padStart(2, '0');
+export const fmt = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+const rej = (error) => ({ ok: false, status: 'rejected', error });
+const NEED_CONFIRM = 'High-risk action: ask the owner in chat first, then call again with confirmed=true';
+
+// ------------------------------------------------------------ platform adapter
+function ps(script, timeout = 20000) {
+  const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8', timeout, windowsHide: true });
+  return r.stdout || '';
+}
+const parseJson = (s) => { try { const v = JSON.parse(s); return Array.isArray(v) ? v : [v]; } catch { return []; } };
+
+export const winPlatform = {
+  name: 'win32',
+  tree(pid) {
+    const rows = parseJson(ps('Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId | ConvertTo-Json -Compress'));
+    const out = [pid];
+    for (let i = 0; i < out.length; i++) for (const r of rows) if (r.ParentProcessId === out[i] && !out.includes(r.ProcessId)) out.push(r.ProcessId);
+    return out;
+  },
+  procs(pids, names = []) {
+    const q = (n) => "'" + String(n).replace(/'/g, "''") + "'";
+    const parts = [];
+    if (pids.length) parts.push(`$l+=Get-Process -Id ${pids.join(',')} -ErrorAction SilentlyContinue`);
+    if (names.length) parts.push(`$l+=Get-Process -Name ${names.map(q).join(',')} -ErrorAction SilentlyContinue`);
+    if (!parts.length) return [];
+    const script = `$l=@(); ${parts.join('; ')}; $l | ForEach-Object { $r=$true; try{ if($_.MainWindowHandle -ne 0){$r=[bool]$_.Responding} }catch{}; $c=0; try{$c=$_.TotalProcessorTime.TotalSeconds}catch{}; $s=''; try{$s=$_.StartTime.ToString('o')}catch{}; [pscustomobject]@{pid=$_.Id;name=$_.ProcessName;title=[string]$_.MainWindowTitle;responding=$r;cpu=$c;start=$s} } | ConvertTo-Json -Compress`;
+    return parseJson(ps(script));
+  },
+  killTree(pids) {
+    const killed = [];
+    for (const pid of [...pids].reverse()) {
+      const r = spawnSync('taskkill', ['/PID', String(pid), '/F'], { windowsHide: true });
+      if (r.status === 0) killed.push(pid);
+    }
+    return killed;
+  },
+  screenshot(outPath) {
+    const p = outPath.replace(/'/g, "''");
+    const out = ps(`Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $b=[System.Windows.Forms.SystemInformation]::VirtualScreen; $bmp=New-Object System.Drawing.Bitmap $b.Width,$b.Height; $g=[System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Left,$b.Top,0,0,$bmp.Size); $g.Dispose(); $bmp.Save('${p}',[System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose(); 'ok'`, 30000);
+    return out.includes('ok') && fs.existsSync(outPath);
+  },
+};
+
+export const posixPlatform = {
+  name: 'posix',
+  tree(pid) {
+    const out = [pid];
+    for (let i = 0; i < out.length; i++) {
+      const r = spawnSync('pgrep', ['-P', String(out[i])], { encoding: 'utf8' });
+      for (const l of (r.stdout || '').split('\n')) { const n = parseInt(l, 10); if (n && !out.includes(n)) out.push(n); }
+    }
+    return out;
+  },
+  procs(pids) {
+    const rows = [];
+    for (const pid of pids) {
+      try {
+        const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+        const rest = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+        rows.push({ pid, name: stat.slice(stat.indexOf('(') + 1, stat.lastIndexOf(')')), title: '', responding: true, cpu: (Number(rest[11]) + Number(rest[12])) / 100, start: '' });
+      } catch { /* already exited */ }
+    }
+    return rows;
+  },
+  killTree(pids) {
+    const killed = [];
+    for (const pid of [...pids].reverse()) { try { process.kill(pid, 'SIGKILL'); killed.push(pid); } catch { /* already gone */ } }
+    return killed;
+  },
+  screenshot() { return false; },
+};
+
+function splitArgs(s) {
+  const out = []; const re = /"([^"]*)"|(\S+)/g; let m;
+  while ((m = re.exec(s || ''))) out.push(m[1] !== undefined ? m[1] : m[2]);
+  return out;
+}
+
+function newestMtime(dir, limit = 20000) {
+  let newest = null; let seen = 0; const stack = [dir];
+  while (stack.length && seen < limit) {
+    const d = stack.pop();
+    let ents; try { ents = fs.readdirSync(d, { withFileTypes: true }); } catch { continue; }
+    for (const e of ents) {
+      const full = path.join(d, e.name);
+      if (e.isDirectory()) { stack.push(full); continue; }
+      seen++;
+      try { const m = fs.statSync(full).mtimeMs; if (!newest || m > newest.t) newest = { t: m, file: full }; } catch { /* ignore */ }
+    }
+  }
+  return newest;
+}
+
+function walk(dir, limit = 5000) {
+  const out = []; const stack = [dir];
+  while (stack.length && out.length < limit) {
+    const d = stack.pop();
+    let ents; try { ents = fs.readdirSync(d, { withFileTypes: true }); } catch { continue; }
+    for (const e of ents) { const full = path.join(d, e.name); out.push({ full, dir: e.isDirectory() }); if (e.isDirectory()) stack.push(full); }
+  }
+  return out;
+}
+
+// ------------------------------------------------------------ path policy
+// Default policy (v0.4.0): every drive is allowed ("allowRoots": ["*"] or no allowRoots), except a small
+// built-in protected set. The owner can add more with "denyRoots" or set "denyDefaults": false.
+// Deny always wins over allow. A script started with commander_run can still do whatever the Windows user
+// can do; this policy limits the file tools and which scripts may be launched, it is not a sandbox.
+export function defaultDenyRoots(env = process.env, platform = process.platform) {
+  const out = [];
+  const add = (p) => { if (p) out.push(path.resolve(p)); };
+  const home = platform === 'win32' ? env.USERPROFILE : env.HOME;
+  if (platform === 'win32') {
+    const sysDrive = env.SystemDrive || 'C:';
+    add(env.SystemRoot || env.windir || sysDrive + '\\Windows');
+    add(env.ProgramFiles); add(env['ProgramFiles(x86)']); add(env.ProgramW6432); add(env.ProgramData);
+    for (const n of ['Recovery', 'Boot', 'EFI', 'Config.Msi', 'Windows.old', '$WinREAgent', '$Windows.~BT', '$Windows.~WS']) add(sysDrive + '\\' + n);
+    if (home) add(path.join(home, 'AppData')); // browser profiles, saved logins, app tokens
+  } else {
+    for (const d of ['/etc', '/proc', '/sys', '/dev', '/boot', '/usr', '/bin', '/sbin', '/lib', '/lib64']) add(d);
+  }
+  if (home) for (const n of ['.ssh', '.aws', '.azure', '.gnupg', '.kube', '.docker']) add(path.join(home, n));
+  return out;
+}
+// Any path containing one of these segment names is protected (case-insensitive on every platform).
+// (the Korean trash folder name is kept for installs that already have one)
+const PROTECTED_NAMES = new Set(['$recycle.bin', 'system volume information', '_win_mcp_commander_trash', '_win_mcp_commander_휴지통', 'commander.key', 'tunnel.token', 'hiberfil.sys', 'pagefile.sys', 'swapfile.sys', '.git-credentials', '.netrc']);
+// Windows user registry hive and its logs; "__key__" is the owner's naming rule for secret files (keys, tokens, passwords)
+const PROTECTED_PREFIXES = ['ntuser.dat', '__key__'];
+// File types that can run code. Writing them is allowed (everything outside the blocked folders is), but it is always logged.
+const EXEC_EXT = new Set(['.bat', '.cmd', '.ps1', '.psm1', '.psd1', '.vbs', '.vbe', '.js', '.jse', '.wsf', '.wsh', '.exe', '.dll', '.msi', '.msp', '.scr', '.com', '.lnk', '.reg', '.hta', '.jar', '.py', '.mjs', '.cjs', '.sh', '.url', '.cpl', '.sys', '.inf']);
+// Names Windows cannot use safely (reserved device names, trailing dot/space) and the secret-file prefix: never create these.
+const RESERVED_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+export function badName(seg) {
+  if (!seg || /[<>:"|?*\x00-\x1f]/.test(seg)) return 'Invalid name: ' + seg;
+  if (RESERVED_RE.test(seg)) return 'Reserved Windows name: ' + seg;
+  if (/[. ]$/.test(seg)) return 'Name must not end with a dot or space: ' + seg;
+  if (seg.toLowerCase().startsWith('__key__')) return 'Names starting with __KEY__ are reserved for secret files: ' + seg;
+  return null;
+}
+const withSep = (p) => (p.endsWith(path.sep) ? p : p + path.sep);
+// Real path of the nearest existing ancestor + the not-yet-existing rest (resolves symlinks/junctions/8.3 names).
+function canon(p) {
+  const full = path.resolve(p);
+  try { return fs.realpathSync.native(full); } catch { /* does not exist (yet) */ }
+  let cur = full; const rest = [];
+  for (;;) {
+    const parent = path.dirname(cur);
+    if (parent === cur) return full;
+    rest.unshift(path.basename(cur)); cur = parent;
+    try { return path.join(fs.realpathSync.native(cur), ...rest); } catch { /* keep walking up */ }
+  }
+}
+
+// ------------------------------------------------------------ core
+export function createCore(cfg) {
+  const dataDir = path.resolve(cfg.dataDir);
+  const platform = cfg.platform || (isWin ? winPlatform : posixPlatform);
+  const exts = cfg.allowedExt || ['.bat', '.ps1'];
+  const sampleMs = cfg.sampleMs || 15000;
+  const minSpanSec = cfg.minSpanSec === undefined ? 20 : cfg.minSpanSec;
+  fs.mkdirSync(path.join(dataDir, 'results'), { recursive: true });
+  const manifestPath = path.join(dataDir, 'trash-manifest.jsonl');
+  const jobs = new Map();
+  const locks = new Map();
+
+  // Policy (allow/deny lists) can be reloaded while running: reloadPolicy(newCfg) keeps running jobs untouched.
+  let allowAll = true; let allowRoots = []; let denyAll = [];
+  function applyPolicy(c) {
+    const rawAllow = Array.isArray(c.allowRoots) && c.allowRoots.length ? c.allowRoots : ['*'];
+    allowAll = rawAllow.includes('*');
+    allowRoots = allowAll ? [] : rawAllow.map((r) => path.resolve(r));
+    const denyList = [...(c.denyDefaults === false ? [] : defaultDenyRoots()), ...(c.denyRoots || []), ...(c.protectedPaths || []), dataDir]
+      .filter(Boolean).map((r) => path.resolve(r));
+    denyAll = [...new Set(denyList.flatMap((r) => { let x = r; try { x = fs.realpathSync.native(r); } catch { /* not there */ } return [r, x]; }))];
+  }
+  applyPolicy(cfg);
+  const hitsDeny = (full) => denyAll.some((r) => norm(withSep(full)).startsWith(norm(withSep(r))));
+  const hitsName = (full) => full.split(/[\\/]/).some((seg) => { const n = seg.toLowerCase(); return PROTECTED_NAMES.has(n) || PROTECTED_PREFIXES.some((x) => n.startsWith(x)); });
+  // true when the path is blocked by the policy (also true for device paths, alternate data streams, ".." paths)
+  const isProtected = (p) => {
+    if (!p || typeof p !== 'string') return true;
+    if (isWin && (/^\\\\[?.]\\/.test(p) || /:/.test(p.slice(2)))) return true;
+    const full = path.resolve(p); const real = canon(p);
+    return hitsDeny(full) || hitsDeny(real) || hitsName(full) || hitsName(real);
+  };
+  const why = (p) => (typeof p === 'string' && p && isProtected(p) ? 'Protected path (blocked by policy): ' + p : null);
+  const containsDeny = (full) => denyAll.some((r) => norm(withSep(r)).startsWith(norm(withSep(full))));
+  const underRoot = (p) => {
+    if (!p || typeof p !== 'string' || p.split(/[\\/]/).includes('..')) return false;
+    if (isProtected(p)) return false;
+    const full = path.resolve(p);
+    if (allowAll) return path.isAbsolute(p);
+    return allowRoots.some((r) => norm(full + path.sep).startsWith(norm(r + path.sep)));
+  };
+  // for trash/move/rename/restore: not an allowed root itself, not a drive root, and must not contain a protected folder
+  const strictUnder = (p) => {
+    if (!underRoot(p)) return false;
+    const full = path.resolve(p);
+    if (path.parse(full).root === full || path.parse(full).root === withSep(full)) return false;
+    if (allowRoots.some((r) => norm(full) === norm(r))) return false;
+    return !containsDeny(full) && !containsDeny(canon(p));
+  };
+  const trashRootFor = (full) => {
+    if (cfg.trashRoot) return cfg.trashRoot(full);
+    const root = path.parse(full).root;
+    if (norm(root) === norm(path.parse(dataDir).root)) return path.join(dataDir, 'trash');
+    return path.join(root, '_Win_MCP_Commander_trash');
+  };
+
+  // ---------------- simple policy (v0.8.0)
+  // Everything outside the blocked folders is allowed. Only these four actions need the owner's chat confirmation
+  // (confirmed=true): trash, move, rename, kill. Every mutating action is written to approvals-log.jsonl.
+  const NEEDS_CONFIRM = new Set(['trash', 'move', 'rename', 'kill']);
+  const auditPath = path.join(dataDir, 'approvals-log.jsonl');
+  function audit(o) {
+    try {
+      try { if (fs.statSync(auditPath).size > 5 * 1024 * 1024) fs.renameSync(auditPath, auditPath + '.1'); } catch { /* none yet */ }
+      fs.appendFileSync(auditPath, JSON.stringify({ time: fmt(new Date()), ...o }) + '\n');
+    } catch { /* logging must never break the tool */ }
+  }
+  // Returns { err } when the action may not run now, otherwise { ok: true }.
+  function authorize(session, action, targets, a) {
+    const confirmed = !!a && a.confirmed === true;
+    const needs = NEEDS_CONFIRM.has(action);
+    const allowed = !needs || confirmed;
+    if (action !== 'read') audit({ session, action, targets, confirmed, outcome: allowed ? (needs ? 'confirmed' : 'done') : 'needs_approval' });
+    if (!allowed) return { err: { ok: false, status: 'needs_approval', error: NEED_CONFIRM, action } };
+    return { ok: true };
+  }
+
+  // ---------------- job execution + resource lock
+  function start(job) {
+    const dir = path.join(dataDir, 'results', job.id);
+    fs.mkdirSync(dir, { recursive: true });
+    job.stdoutPath = path.join(dir, 'stdout.txt');
+    job.stderrPath = path.join(dir, 'stderr.txt');
+    const out = fs.openSync(job.stdoutPath, 'w');
+    const err = fs.openSync(job.stderrPath, 'w');
+    const ext = path.extname(job.script).toLowerCase();
+    const wd = path.dirname(job.script);
+    let cmd; let args; const opt = { cwd: wd, stdio: ['ignore', out, err], windowsHide: true };
+    if (isWin && ext === '.bat') { cmd = 'cmd.exe'; args = ['/d', '/s', '/c', `""${job.script}" ${job.args}"`]; opt.windowsVerbatimArguments = true; }
+    else if (isWin && ext === '.ps1') { cmd = 'powershell.exe'; args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', job.script, ...splitArgs(job.args)]; }
+    else { cmd = 'sh'; args = [job.script, ...splitArgs(job.args)]; }
+    job.state = 'running';
+    job.startedAt = new Date();
+    try {
+      job.child = spawn(cmd, args, opt);
+    } catch (e) {
+      fs.closeSync(out); fs.closeSync(err);
+      return finish(job, null, 'spawn-error: ' + e.message);
+    }
+    fs.closeSync(out); fs.closeSync(err);
+    job.known.add(job.child.pid);
+    job.child.on('error', (e) => finish(job, null, 'error: ' + e.message));
+    job.child.on('exit', (code, signal) => finish(job, code, signal));
+    job.sampler = setInterval(() => sample(job), sampleMs);
+    job.sampler.unref();
+    job.timer = setTimeout(() => { job.timedOut = true; }, job.timeoutSec * 1000); // when the time limit passes, only mark it; do not kill
+    job.timer.unref();
+    sample(job);
+  }
+
+  function finish(job, code, signal) {
+    if (job.endedAt) return;
+    job.endedAt = new Date();
+    job.exitCode = code;
+    job.signal = signal || '';
+    if (job.sampler) clearInterval(job.sampler);
+    if (job.timer) clearTimeout(job.timer);
+    job.state = job.killed ? 'killed' : (typeof signal === 'string' && signal.includes('error') ? 'error' : 'done');
+    if (job.watchDir && underRoot(job.watchDir) && fs.existsSync(job.watchDir)) {
+      job.changedFiles = walk(job.watchDir).filter((e) => !e.dir).filter((e) => { try { return fs.statSync(e.full).mtimeMs >= job.startedAt.getTime(); } catch { return false; } }).slice(0, 500).map((e) => e.full);
+    }
+    try { fs.writeFileSync(path.join(dataDir, 'results', job.id, 'result.json'), JSON.stringify(summary(job), null, 2)); } catch { /* ignore */ }
+    release(job);
+  }
+
+  function acquire(job) {
+    let L = locks.get(job.lock);
+    if (!L) { L = { holder: null, queue: [] }; locks.set(job.lock, L); }
+    if (!L.holder) { L.holder = job.id; start(job); } else { L.queue.push(job.id); job.state = 'queued'; }
+  }
+  function release(job) {
+    if (!job.lock) return;
+    const L = locks.get(job.lock);
+    if (!L) return;
+    if (L.holder !== job.id) { L.queue = L.queue.filter((x) => x !== job.id); return; }
+    L.holder = null;
+    while (L.queue.length) {
+      const nj = jobs.get(L.queue.shift());
+      if (nj && nj.state === 'queued') { L.holder = nj.id; start(nj); break; }
+    }
+  }
+
+  function sample(job) {
+    if (job.state !== 'running') return;
+    try {
+      for (const p of platform.tree(job.child.pid)) job.known.add(p);
+      const rows = platform.procs([...job.known], job.watchProcs);
+      job.samples.push({ t: Date.now(), cpu: rows.reduce((a, r) => a + (Number(r.cpu) || 0), 0) });
+      if (job.samples.length > 240) job.samples.shift();
+    } catch { /* sampling failed: ignore */ }
+  }
+  function cpuDelta(job, sec) {
+    if (job.samples.length < 2) return null;
+    const latest = job.samples[job.samples.length - 1];
+    const ref = job.samples.find((s) => s.t >= Date.now() - sec * 1000);
+    if (!ref) return null;
+    const span = (latest.t - ref.t) / 1000;
+    if (span < minSpanSec) return null;
+    return { delta: Math.round(Math.max(0, latest.cpu - ref.cpu) * 10) / 10, span: Math.round(span) };
+  }
+
+  const summary = (j) => ({
+    job_id: j.id, session: j.session, state: j.state, script: j.script, lock: j.lock || '',
+    created: fmt(j.createdAt), started: j.startedAt ? fmt(j.startedAt) : '', ended: j.endedAt ? fmt(j.endedAt) : '',
+    exit_code: j.exitCode === undefined ? null : j.exitCode, timed_out: !!j.timedOut,
+    stdout: j.stdoutPath || '', stderr: j.stderrPath || '', changed_files: j.changedFiles || [],
+  });
+
+  const own = (session, id) => {
+    if (!session) return { err: rej('session (the calling session name) is required') };
+    const j = jobs.get(id);
+    if (!j) return { err: rej('unknown job id: ' + id) };
+    if (j.session !== session) return { err: rej("cannot access another session's job") };
+    return { job: j };
+  };
+
+  // ---------------- public API: run / check / kill
+  function run(session, a) {
+    if (!session) return rej('session (the calling session name) is required');
+    const script = path.resolve(String(a.script || ''));
+    if (!underRoot(script) || !exts.includes(path.extname(script).toLowerCase())) return rej(why(a.script) || 'path or file type not allowed: ' + a.script);
+    if (!fs.existsSync(script)) return rej('file not found: ' + script);
+    const id = 'J' + Date.now().toString(36) + crypto.randomBytes(2).toString('hex');
+    const job = {
+      id, session, script, args: a.args || '', lock: a.lock || '', timeoutSec: a.timeout_sec || 1800, stallSec: a.stall_sec || 0,
+      logfile: a.logfile || '', watchDir: a.watch_dir || '', watchProcs: Array.isArray(a.watch_procs) ? a.watch_procs : [],
+      state: 'queued', createdAt: new Date(), samples: [], known: new Set(), killed: false, timedOut: false,
+    };
+    jobs.set(id, job);
+    if (job.lock) acquire(job); else start(job);
+    const L = job.lock ? locks.get(job.lock) : null;
+    return { ok: true, job_id: id, state: job.state, waiting_for: job.state === 'queued' && L ? L.holder : '' };
+  }
+
+  function status(session, id) {
+    const r = own(session, id);
+    if (r.err) return r.err;
+    const j = r.job;
+    const rep = { ok: true, ...summary(j) };
+    if (j.state === 'queued') {
+      const L = locks.get(j.lock);
+      rep.verdict = 'waiting (resource lock)';
+      rep.evidence = [`lock '${j.lock}' is held by job ${L ? L.holder : '?'}. This job starts automatically when it finishes`];
+      return rep;
+    }
+    if (j.state !== 'running') { rep.verdict = j.state === 'killed' ? 'finished (killed)' : 'finished'; return rep; }
+    sample(j);
+    rep.elapsed_sec = Math.round((Date.now() - j.startedAt.getTime()) / 1000);
+    const c60 = cpuDelta(j, 60); const c300 = cpuDelta(j, 300);
+    rep.cpu_delta_60s = c60 ? c60.delta : null;
+    rep.cpu_delta_300s = c300 ? c300.delta : null;
+    let rows = [];
+    try { rows = platform.procs([...j.known], j.watchProcs); } catch { /* ignore */ }
+    rep.processes = rows.slice(0, 30).map((r) => ({ pid: r.pid, name: r.name, responding: r.responding !== false, title: r.title || '', cpu_sec: Math.round((r.cpu || 0) * 10) / 10 }));
+    const notResp = rows.some((r) => r.responding === false);
+    rep.not_responding = notResp;
+    const ages = [];
+    const age = (p, key) => { try { const a = Math.round((Date.now() - fs.statSync(p).mtimeMs) / 1000); rep[key] = a; ages.push(a); } catch { /* missing */ } };
+    age(j.stdoutPath, 'stdout_age_sec');
+    if (j.logfile && underRoot(j.logfile)) age(j.logfile, 'logfile_age_sec');
+    if (j.watchDir && underRoot(j.watchDir) && fs.existsSync(j.watchDir)) {
+      const n = newestMtime(j.watchDir);
+      if (n) { const a = Math.round((Date.now() - n.t) / 1000); rep.watch_dir_newest_age_sec = a; rep.watch_dir_newest_file = n.file; ages.push(a); }
+    }
+    const idle = ages.length ? Math.min(...ages) : null;
+    const thr = j.stallSec > 0 ? j.stallSec : 600;
+    const ev = [];
+    ev.push(c60 ? `CPU +${c60.delta}s over the last ${c60.span}s` : `not enough CPU samples (${Math.round(sampleMs / 1000)}s apart, need at least ${minSpanSec}s)`);
+    ev.push(idle !== null ? `output file last changed ${idle}s ago (threshold ${thr}s)` : 'no output file info');
+    if (notResp) ev.push('a window is not responding');
+    const dlg = rows.some((r) => /(오류|경고|확인|알림|메시지|Error|Warning|Alert|Confirm|Message)/i.test(r.title || ''));
+    if (dlg) ev.push('a window title looks like an error/warning/confirmation dialog');
+    if (j.timedOut) ev.push(`time limit ${j.timeoutSec}s exceeded (not killed automatically)`);
+    const cpuActive = !!(c60 && c60.delta >= 1);
+    const outActive = idle !== null && idle <= thr;
+    let verdict;
+    if (notResp) verdict = 'not responding (suspected hang)';
+    else if (cpuActive || outActive) verdict = 'normal delay (in progress)';
+    else if (!c60 && idle === null) verdict = 'cannot tell (not enough samples)';
+    else if (dlg) verdict = 'suspected waiting on a dialog';
+    else verdict = 'suspected stall';
+    rep.verdict = verdict;
+    rep.evidence = ev;
+    return rep;
+  }
+
+  function jobList(session) {
+    if (!session) return rej('session (the calling session name) is required');
+    return { ok: true, jobs: [...jobs.values()].filter((j) => j.session === session).map(summary) };
+  }
+
+  function kill(session, id, confirmed) {
+    const r = own(session, id);
+    if (r.err) return r.err;
+    const j = r.job;
+    const az = authorize(session, 'kill', [j.script], { confirmed });
+    if (az.err) return az.err;
+    if (j.state === 'queued') { j.killed = true; j.state = 'killed'; j.endedAt = new Date(); release(j); return { ok: true, status: 'done', cancelled_queued: true }; }
+    if (j.state !== 'running') return rej('job already finished: ' + j.state);
+    sample(j);
+    let rows = [];
+    try { rows = platform.procs([...j.known], []); } catch { /* ignore */ }
+    const byPid = new Map(rows.map((x) => [x.pid, x]));
+    const target = []; const skipped = [];
+    for (const pid of j.known) {
+      const info = byPid.get(pid);
+      if (!info) continue;
+      if (info.start && new Date(info.start).getTime() < j.startedAt.getTime() - 5000) { skipped.push({ pid, name: info.name, reason: 'process that was already running before this job' }); continue; }
+      target.push(pid);
+    }
+    j.killed = true;
+    const killed = platform.killTree(target);
+    return { ok: true, status: 'done', killed, skipped, note: j.watchProcs.length ? `watch_procs (${j.watchProcs.join(', ')}) were not started by the commander, so they are not killed` : '' };
+  }
+
+  function screenshot() {
+    const out = path.join(dataDir, 'results', 'screen_' + Date.now() + '.png');
+    if (!platform.screenshot(out)) return rej('screenshot failed (screen locked or unsupported environment)');
+    return { ok: true, path: out };
+  }
+
+  // ---------------- trash / move / rename / restore
+  const addManifest = (o) => fs.appendFileSync(manifestPath, JSON.stringify(o) + '\n');
+  const readManifest = () => {
+    const m = new Map();
+    if (!fs.existsSync(manifestPath)) return m;
+    for (const ln of fs.readFileSync(manifestPath, 'utf8').split('\n')) {
+      if (!ln.trim()) continue;
+      let o; try { o = JSON.parse(ln); } catch { continue; }
+      if (o.restored) m.delete(o.entry); else if (o.entry) m.set(o.entry, o);
+    }
+    return m;
+  };
+  let seq = 0;
+
+  function trash(session, a) {
+    if (!session) return rej('session (the calling session name) is required');
+    const paths = Array.isArray(a.paths) ? a.paths : (a.path ? [a.path] : []);
+    if (!paths.length) return rej('path or paths is required');
+    for (const p of paths) {
+      if (!strictUnder(p)) return rej(why(p) || 'path not allowed (or it is the allowed folder itself): ' + p);
+      if (!fs.existsSync(p)) return rej('path does not exist: ' + p);
+    }
+    const az = authorize(session, 'trash', paths.map((p) => path.resolve(p)), a);
+    if (az.err) return az.err;
+    const stamp = fmt(new Date()).replace(/[-: ]/g, '').replace(/^(\d{8})(\d{6})$/, '$1_$2');
+    const base = 'T' + Date.now().toString(36) + (seq++);
+    const items = [];
+    paths.forEach((p, i) => {
+      const full = path.resolve(p);
+      const entry = `${base}-${i + 1}`;
+      const dir = path.join(trashRootFor(full), `${stamp}_${entry}`);
+      const dest = path.join(dir, path.basename(full));
+      try {
+        fs.mkdirSync(dir, { recursive: true });
+        fs.renameSync(full, dest);
+        addManifest({ entry, time: fmt(new Date()), session, original: full, trashed: dest, is_dir: fs.statSync(dest).isDirectory(), note: a.confirm_note || '' });
+        items.push({ entry, original: full, trashed: dest, ok: true });
+      } catch (e) { items.push({ entry, original: full, ok: false, error: e.message }); }
+    });
+    const failed = items.filter((x) => !x.ok).length;
+    return { ok: failed === 0, status: failed ? 'error' : 'done', items };
+  }
+
+  function move(session, a) {
+    if (!session) return rej('session (the calling session name) is required');
+    if (!strictUnder(a.src)) return rej(why(a.src) || 'source path not allowed: ' + a.src);
+    if (!strictUnder(a.dst)) return rej(why(a.dst) || 'destination path not allowed: ' + a.dst);
+    if (!fs.existsSync(a.src)) return rej('source does not exist: ' + a.src);
+    const s = path.resolve(a.src); const d = path.resolve(a.dst);
+    if (fs.existsSync(d)) return rej('destination already exists (not overwritten): ' + d);
+    if (norm(d + path.sep).startsWith(norm(s + path.sep))) return rej('cannot move a folder into itself');
+    const bn = badName(path.basename(d)); if (bn) return rej(bn);
+    const az = authorize(session, 'move', [s, d], a);
+    if (az.err) return az.err;
+    try { fs.mkdirSync(path.dirname(d), { recursive: true }); fs.renameSync(s, d); } catch (e) { return { ok: false, status: 'error', error: e.message }; }
+    return { ok: true, status: 'done', from_path: s, to_path: d };
+  }
+
+  function rename(session, a) {
+    if (!session) return rej('session (the calling session name) is required');
+    if (!strictUnder(a.path)) return rej(why(a.path) || 'path not allowed: ' + a.path);
+    if (!fs.existsSync(a.path)) return rej('path does not exist: ' + a.path);
+    const nn = String(a.new_name || '');
+    if (!nn.trim() || /[\\/:*?"<>|]/.test(nn) || nn.includes('..')) return rej('invalid new name: ' + nn);
+    const s = path.resolve(a.path); const d = path.join(path.dirname(s), nn);
+    if (fs.existsSync(d)) return rej('an item with that name already exists (not overwritten): ' + d);
+    const bn = badName(nn); if (bn) return rej(bn);
+    const az = authorize(session, 'rename', [s, d], a);
+    if (az.err) return az.err;
+    try { fs.renameSync(s, d); } catch (e) { return { ok: false, status: 'error', error: e.message }; }
+    return { ok: true, status: 'done', from_path: s, to_path: d };
+  }
+
+  function restore(session, a) {
+    if (!session) return rej('session (the calling session name) is required');
+    const m = readManifest(); const o = m.get(String(a.entry));
+    if (!o) return rej('not in the restore list (already restored or wrong id): ' + a.entry);
+    if (!strictUnder(o.original)) return rej(why(o.original) || 'original path not allowed: ' + o.original);
+    if (!fs.existsSync(o.trashed)) return rej('file is missing from the trash: ' + o.trashed);
+    if (fs.existsSync(o.original)) return rej('original path already exists (not overwritten): ' + o.original);
+    try { fs.mkdirSync(path.dirname(o.original), { recursive: true }); fs.renameSync(o.trashed, o.original); } catch (e) { return { ok: false, status: 'error', error: e.message }; }
+    addManifest({ entry: o.entry, restored: fmt(new Date()), session });
+    return { ok: true, status: 'done', original: o.original };
+  }
+
+  function trashList() {
+    const list = [...readManifest().values()].sort((x, y) => String(y.time).localeCompare(String(x.time))).slice(0, 300);
+    return { ok: true, total: list.length, entries: list };
+  }
+
+  // ---------------- file tools (v0.5.0): write / read / copy / mkdir. Messages are English (development rule 005).
+  const MAX_WRITE = cfg.maxWriteBytes || 5 * 1024 * 1024;
+  const WALK_LIMIT = 20000;
+  const isExec = (p) => EXEC_EXT.has(path.extname(p).toLowerCase());
+  function trashOne(session, full, note) {
+    const stamp = fmt(new Date()).replace(/[-: ]/g, '').replace(/^(\d{8})(\d{6})$/, '$1_$2');
+    const entry = 'T' + Date.now().toString(36) + (seq++) + '-1';
+    const dir = path.join(trashRootFor(full), `${stamp}_${entry}`);
+    const dest = path.join(dir, path.basename(full));
+    fs.mkdirSync(dir, { recursive: true });
+    fs.renameSync(full, dest);
+    addManifest({ entry, time: fmt(new Date()), session, original: full, trashed: dest, is_dir: false, note: note || '' });
+    return { entry, trashed: dest };
+  }
+  const checkSegments = (full) => {
+    const rest = full.slice(path.parse(full).root.length).split(/[\\/]/).filter(Boolean);
+    for (const seg of rest) { const bn = badName(seg); if (bn) return bn; }
+    return null;
+  };
+
+  function write(session, a) {
+    if (!session) return rej('session is required');
+    const p = a.path;
+    if (!underRoot(p) || !strictUnder(p)) return rej(why(p) || 'Path not allowed: ' + p);
+    const full = path.resolve(p);
+    const bn = checkSegments(full); if (bn) return rej(bn);
+    const mode = a.mode || 'create';
+    if (!['create', 'overwrite', 'append'].includes(mode)) return rej('mode must be create, overwrite or append');
+    const enc = a.encoding || 'utf8';
+    if (!['utf8', 'utf8bom', 'base64'].includes(enc)) return rej('encoding must be utf8, utf8bom or base64');
+    if (typeof a.content !== 'string') return rej('content (string) is required');
+    let buf;
+    if (enc === 'base64') buf = Buffer.from(a.content, 'base64');
+    else {
+      let text = a.content;
+      if (a.eol === 'crlf') text = text.replace(/\r?\n/g, '\r\n');
+      buf = Buffer.from(text, 'utf8');
+      if (enc === 'utf8bom' && mode !== 'append') buf = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), buf]);
+    }
+    if (buf.length > MAX_WRITE) return rej(`Content too large (${buf.length} bytes, limit ${MAX_WRITE})`);
+    let exists = false;
+    try { const st = fs.lstatSync(full); exists = true; if (st.isDirectory()) return rej('Path is a directory: ' + full); } catch { /* new file */ }
+    if (mode === 'create' && exists) return rej('File already exists (not overwritten). Use mode "overwrite" (old file goes to the trash) or "append": ' + full);
+    if (mode !== 'create' && !exists) { /* nothing to overwrite or append to: behaves like create */ }
+    const parent = path.dirname(full);
+    if (!fs.existsSync(parent)) { if (a.make_parents !== true) return rej('Parent folder does not exist (set make_parents=true): ' + parent); }
+    const action = isExec(full) ? 'write_exec' : (exists ? 'overwrite' : 'write'); // all allowed; the old file of an overwrite goes to the trash
+    const az = authorize(session, action, [full], a);
+    if (az.err) return az.err;
+    let trashed = null;
+    try {
+      fs.mkdirSync(parent, { recursive: true });
+      if (exists && mode === 'append') fs.appendFileSync(full, buf);
+      else {
+        if (exists) trashed = trashOne(session, full, 'replaced by commander_write');
+        const tmp = full + '.tmp-' + crypto.randomBytes(3).toString('hex');
+        fs.writeFileSync(tmp, buf, { flag: 'wx' });
+        try { fs.renameSync(tmp, full); } catch (e) { try { fs.unlinkSync(tmp); } catch { /* ignore */ } throw e; }
+      }
+    } catch (e) { return { ok: false, status: 'error', error: e.message, old_file_in_trash: trashed }; }
+    return { ok: true, status: 'done', path: full, bytes: buf.length, action, mode: exists && mode === 'append' ? 'append' : (exists ? 'overwrite' : 'create'), old_file_in_trash: trashed };
+  }
+
+  function read(session, a) {
+    if (!session) return rej('session is required');
+    if (!underRoot(a.path)) return rej(why(a.path) || 'Path not allowed: ' + a.path);
+    let st; try { st = fs.statSync(a.path); } catch { return rej('Not found: ' + a.path); }
+    if (!st.isFile()) return rej('Not a file: ' + a.path);
+    const full = path.resolve(a.path);
+    const az = authorize(session, 'read', [full], a);
+    if (az.err) return az.err;
+    const offset = Math.max(0, Number(a.offset) || 0);
+    const length = Math.min(Math.max(1, Number(a.length) || 65536), 1048576);
+    const take = Math.max(0, Math.min(length, st.size - offset));
+    const buf = Buffer.alloc(take);
+    const fd = fs.openSync(full, 'r');
+    try { if (take) fs.readSync(fd, buf, 0, take, offset); } finally { fs.closeSync(fd); }
+    const enc = a.encoding || 'utf8';
+    const text = enc === 'base64' ? buf.toString('base64') : new TextDecoder(enc === 'cp949' ? 'euc-kr' : 'utf-8').decode(buf);
+    return { ok: true, path: full, size: st.size, modified: fmt(st.mtime), offset, bytes_read: take, next_offset: offset + take, eof: offset + take >= st.size, encoding: enc, text };
+  }
+
+  function copy(session, a) {
+    if (!session) return rej('session is required');
+    if (!underRoot(a.src)) return rej(why(a.src) || 'Source not allowed: ' + a.src);
+    if (!strictUnder(a.dst)) return rej(why(a.dst) || 'Destination not allowed: ' + a.dst);
+    const s = path.resolve(a.src); const d = path.resolve(a.dst);
+    let st; try { st = fs.statSync(s); } catch { return rej('Source not found: ' + s); }
+    if (fs.existsSync(d)) return rej('Destination already exists (not overwritten): ' + d);
+    if (norm(d + path.sep).startsWith(norm(s + path.sep))) return rej('Cannot copy a folder into itself');
+    const bn = checkSegments(d); if (bn) return rej(bn);
+    let files = 1; let bytes = st.size; let exec = isExec(s); let truncated = false;
+    if (st.isDirectory()) {
+      const all = walk(s, WALK_LIMIT); truncated = all.length >= WALK_LIMIT;
+      const fl = all.filter((e) => !e.dir && !isProtected(e.full));
+      files = fl.length; bytes = 0; exec = false;
+      for (const e of fl) { try { bytes += fs.statSync(e.full).size; } catch { /* skip */ } if (isExec(e.full)) exec = true; }
+      if (truncated) { files = WALK_LIMIT + 1; }
+    }
+    const az = authorize(session, exec ? 'write_exec' : 'copy', [d], a);
+    if (az.err) return az.err;
+    try {
+      fs.mkdirSync(path.dirname(d), { recursive: true });
+      fs.cpSync(s, d, { recursive: true, errorOnExist: true, force: false, verbatimSymlinks: true, filter: (x) => !isProtected(x) });
+    } catch (e) { return { ok: false, status: 'error', error: e.message }; }
+    return { ok: true, status: 'done', from_path: s, to_path: d, files, bytes, protected_items_skipped: 'items matching the protected-path policy are never copied' };
+  }
+
+  function mkdir(session, a) {
+    if (!session) return rej('session is required');
+    if (!underRoot(a.path) || !strictUnder(a.path)) return rej(why(a.path) || 'Path not allowed: ' + a.path);
+    const full = path.resolve(a.path);
+    const bn = checkSegments(full); if (bn) return rej(bn);
+    try { const st = fs.statSync(full); return st.isDirectory() ? { ok: true, status: 'done', path: full, created: false } : rej('A file with that name exists: ' + full); } catch { /* does not exist yet */ }
+    const az = authorize(session, 'mkdir', [full], a);
+    if (az.err) return az.err;
+    try { fs.mkdirSync(full, { recursive: true }); } catch (e) { return { ok: false, status: 'error', error: e.message }; }
+    return { ok: true, status: 'done', path: full, created: true };
+  }
+
+  // ---------------- read-only
+  function list(a) {
+    if (!underRoot(a.path)) return rej(why(a.path) || 'path not allowed: ' + a.path);
+    if (!fs.existsSync(a.path) || !fs.statSync(a.path).isDirectory()) return rej('not a folder or does not exist: ' + a.path);
+    const max = Math.min(Number(a.max) || 300, 1000);
+    let items = a.recurse === true ? walk(a.path, 20000).map((e) => e.full) : fs.readdirSync(a.path).map((n) => path.join(a.path, n));
+    let infos = items.map((p) => { try { const st = fs.statSync(p); return { path: p, dir: st.isDirectory(), bytes: st.isDirectory() ? null : st.size, time: fmt(st.mtime), t: st.mtimeMs }; } catch { return null; } }).filter(Boolean);
+    if (a.sort === 'time') infos.sort((x, y) => y.t - x.t);
+    return { ok: true, total: infos.length, entries: infos.slice(0, max).map(({ t, ...r }) => r) };
+  }
+
+  function tail(a) {
+    if (!underRoot(a.path)) return rej(why(a.path) || 'path not allowed: ' + a.path);
+    if (!fs.existsSync(a.path) || !fs.statSync(a.path).isFile()) return rej('not a file or does not exist: ' + a.path);
+    const n = Math.min(Number(a.lines) || 50, 500);
+    const st = fs.statSync(a.path);
+    const take = Math.min(st.size, 262144);
+    const fd = fs.openSync(a.path, 'r');
+    const buf = Buffer.alloc(take);
+    try { fs.readSync(fd, buf, 0, take, st.size - take); } finally { fs.closeSync(fd); }
+    const text = new TextDecoder(a.encoding === 'cp949' ? 'euc-kr' : 'utf-8').decode(buf);
+    let lines = text.split(/\r?\n/);
+    if (lines.length > n) lines = lines.slice(lines.length - n);
+    let joined = lines.join('\n');
+    if (joined.length > 65536) joined = joined.slice(joined.length - 65536);
+    return { ok: true, size: st.size, modified: fmt(st.mtime), text: joined };
+  }
+
+  return { run, status, jobList, kill, screenshot, trash, move, rename, restore, trashList, list, tail, write, read, copy, mkdir, _underRoot: underRoot, _strictUnder: strictUnder, _isProtected: isProtected, reloadPolicy: applyPolicy };
+}

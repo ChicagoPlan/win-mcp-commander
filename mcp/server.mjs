@@ -1,0 +1,142 @@
+// Win_MCP_Commander local MCP server - stdio, no third-party packages.
+// Claude Desktop runs it as `node server.mjs` (claude_desktop_config.json).
+// Config: env COMMANDER_CONFIG, or commander.config.json next to server.mjs
+//   { "allowRoots": ["D:\\Inventor\\AGV_20261031"], "dataDir": "C:\\AI\\Win_MCP_Commander\\data" }
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { createCore } from './core.mjs';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const cfgPath = process.env.COMMANDER_CONFIG || path.join(here, 'commander.config.json');
+let cfg;
+try { cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')); } catch (e) { process.stderr.write(`cannot read config file: ${cfgPath} (${e.message})\n`); process.exit(1); }
+if (!cfg.dataDir) cfg.dataDir = path.join(here, 'data');
+// The launcher passes its install folder (keys, config, core files) so it is always protected.
+// The config file itself is always protected too (it holds the folder policy).
+const finishCfg = (c) => { if (!c.dataDir) c.dataDir = cfg.dataDir; c.protectedPaths = [...(c.protectedPaths || []), cfgPath]; if (process.env.COMMANDER_PROTECT_HOME) c.protectedPaths.push(process.env.COMMANDER_PROTECT_HOME); return c; };
+finishCfg(cfg);
+const allowLabel = Array.isArray(cfg.allowRoots) && cfg.allowRoots.length && !cfg.allowRoots.includes('*') ? `${cfg.allowRoots.length} allowed folder(s)` : 'all drives (protected paths excluded)';
+const core = createCore(cfg);
+// Folder policy changes (commander.config.json: allowRoots, denyRoots, denyDefaults) apply without a restart.
+let cfgMtime = 0; try { cfgMtime = fs.statSync(cfgPath).mtimeMs; } catch {}
+function reloadPolicyIfChanged() {
+  try {
+    const m = fs.statSync(cfgPath).mtimeMs;
+    if (m === cfgMtime) return;
+    const next = finishCfg(JSON.parse(fs.readFileSync(cfgPath, 'utf8')));
+    core.reloadPolicy(next); cfgMtime = m;
+    process.stderr.write('Folder policy reloaded from commander.config.json\n');
+  } catch (e) { process.stderr.write('Folder policy NOT reloaded (kept the previous one): ' + e.message + '\n'); }
+}
+
+const SESSION = { type: 'string', description: 'Name of the calling Claude session/project (e.g. "CAD automation"). Only sessions with the same name can see and act on each other\'s jobs.' };
+const CONFIRMED = { type: 'boolean', description: 'true only after the owner confirmed this action in chat. Never set true without that confirmation.' };
+const obj = (properties, required) => ({ type: 'object', properties, required });
+
+const TOOLS = [
+  { name: 'commander_run', description: 'Run a .bat/.ps1 (outside the blocked folders) in the background. Returns a job_id immediately without waiting. Jobs given the same lock name (e.g. "inventor") run one after another; different or no lock runs concurrently. Always set a lock for a resource that must run one at a time. Check progress/results with commander_status.',
+    inputSchema: obj({ session: SESSION, script: { type: 'string', description: 'Full path of the .bat/.ps1 to run (outside blocked folders)' }, args: { type: 'string', description: 'Arguments (optional)' }, lock: { type: 'string', description: 'Resource lock name (optional)' }, timeout_sec: { type: 'number', description: 'Time limit in seconds. Passing it only marks the job; it is not killed. Default 1800' }, stall_sec: { type: 'number', description: 'Seconds without output change before the job is judged a suspected stall' }, logfile: { type: 'string', description: 'Progress log file (optional)' }, watch_dir: { type: 'string', description: 'Folder whose changed files should be tracked (optional)' }, watch_procs: { type: 'array', items: { type: 'string' }, description: 'Process names to include in CPU/responsiveness checks (e.g. ["Inventor"]). Checked only; never killed' } }, ['session', 'script']) },
+  { name: 'commander_status', description: 'Return a job\'s state and a verdict (CPU growth, unresponsive windows, window titles, output changes, plus verdict and evidence). When a job is slow or looks stuck, judge from verdict and evidence: if "normal delay", wait; if "suspected waiting on a dialog" / "suspected stall" / "not responding", check the screen with commander_screenshot, tell the owner, and get confirmation before acting (commander_kill). This tool changes nothing.',
+    inputSchema: obj({ session: SESSION, job_id: { type: 'string' } }, ['session', 'job_id']) },
+  { name: 'commander_jobs', description: 'List the jobs started by my session (state, start/end time, result file path).', inputSchema: obj({ session: SESSION }, ['session']) },
+  { name: 'commander_kill', description: 'Force-kill only the processes of a job started by my session (only processes the commander started; watch_procs are not targets). Queued jobs are cancelled. High risk: get the owner\'s chat confirmation, then confirmed=true.',
+    inputSchema: obj({ session: SESSION, job_id: { type: 'string' }, confirmed: CONFIRMED }, ['session', 'job_id', 'confirmed']) },
+  { name: 'commander_screenshot', description: 'Capture the whole screen and return it as an image. For checking dialogs or error windows. May fail if the screen is locked.', inputSchema: obj({ session: SESSION }, ['session']) },
+  { name: 'commander_trash', description: 'Move files/folders to the commander\'s own trash (not a permanent delete; undo with commander_restore). The allowed root itself cannot be trashed. High risk: owner\'s chat confirmation, then confirmed=true.',
+    inputSchema: obj({ session: SESSION, path: { type: 'string' }, paths: { type: 'array', items: { type: 'string' }, description: 'Several at once (instead of path)' }, confirmed: CONFIRMED, confirm_note: { type: 'string', description: 'One line describing what the owner confirmed (for the log)' } }, ['session', 'confirmed']) },
+  { name: 'commander_move', description: 'Move within allowed folders (refused if the destination exists; never overwrites). High risk: owner\'s confirmation, then confirmed=true.',
+    inputSchema: obj({ session: SESSION, src: { type: 'string' }, dst: { type: 'string', description: 'New full path' }, confirmed: CONFIRMED }, ['session', 'src', 'dst', 'confirmed']) },
+  { name: 'commander_rename', description: 'Rename a file/folder (refused if the name exists). High risk: owner\'s confirmation, then confirmed=true.',
+    inputSchema: obj({ session: SESSION, path: { type: 'string' }, new_name: { type: 'string' }, confirmed: CONFIRMED }, ['session', 'path', 'new_name', 'confirmed']) },
+  { name: 'commander_restore', description: 'Put a trashed item back at its original path (refused if something is already there).', inputSchema: obj({ session: SESSION, entry: { type: 'string', description: 'entry from a commander_trash result or commander_trash_list' } }, ['session', 'entry']) },
+  { name: 'commander_trash_list', description: 'List restorable trash items (latest 300).', inputSchema: obj({ session: SESSION }, ['session']) },
+  { name: 'commander_list', description: 'List a folder (read-only). sort="time" sorts by most recently modified.',
+    inputSchema: obj({ session: SESSION, path: { type: 'string' }, recurse: { type: 'boolean' }, sort: { type: 'string', enum: ['name', 'time'] }, max: { type: 'number' } }, ['session', 'path']) },
+  { name: 'commander_tail', description: 'Read the end of a file (read-only; works on logs still being written). Use encoding="cp949" for Korean-Windows batch output.',
+    inputSchema: obj({ session: SESSION, path: { type: 'string' }, lines: { type: 'number' }, encoding: { type: 'string', enum: ['utf8', 'cp949'] } }, ['session', 'path']) },
+  { name: 'commander_write', description: 'Create or change a text/binary file. Default mode "create" refuses to touch an existing file. mode "overwrite" moves the old file to the commander trash first (restorable), "append" adds to the end. Files that can run code (.bat .ps1 .exe .js ...) need their own approval level (action write_exec). No confirmation is needed (everything outside the blocked folders is allowed; every write is logged). Use encoding "utf8bom" for .ps1/.bat files containing Korean text, eol "crlf" for .bat.',
+    inputSchema: obj({ session: SESSION, path: { type: 'string' }, content: { type: 'string' }, mode: { type: 'string', enum: ['create', 'overwrite', 'append'] }, encoding: { type: 'string', enum: ['utf8', 'utf8bom', 'base64'] }, eol: { type: 'string', enum: ['lf', 'crlf'] }, make_parents: { type: 'boolean', description: 'create missing parent folders' }, }, ['session', 'path', 'content']) },
+  { name: 'commander_read', description: 'Read a file (text or base64) in chunks of up to 1 MB: use offset and next_offset to continue. encoding "cp949" for Korean batch output. Read-only.',
+    inputSchema: obj({ session: SESSION, path: { type: 'string' }, offset: { type: 'number' }, length: { type: 'number' }, encoding: { type: 'string', enum: ['utf8', 'cp949', 'base64'] } }, ['session', 'path']) },
+  { name: 'commander_copy', description: 'Copy a file or folder (never overwrites; the destination must not exist). Protected items inside a folder are skipped.',
+    inputSchema: obj({ session: SESSION, src: { type: 'string' }, dst: { type: 'string', description: 'new full path' } }, ['session', 'src', 'dst']) },
+  { name: 'commander_mkdir', description: 'Create a folder (parents included). Succeeds without change if it already exists.',
+    inputSchema: obj({ session: SESSION, path: { type: 'string' } }, ['session', 'path']) },
+];
+
+const HANDLERS = {
+  commander_run: (a) => core.run(a.session, a),
+  commander_status: (a) => core.status(a.session, a.job_id),
+  commander_jobs: (a) => core.jobList(a.session),
+  commander_kill: (a) => core.kill(a.session, a.job_id, a.confirmed),
+  commander_screenshot: () => core.screenshot(),
+  commander_trash: (a) => core.trash(a.session, a),
+  commander_move: (a) => core.move(a.session, a),
+  commander_rename: (a) => core.rename(a.session, a),
+  commander_restore: (a) => core.restore(a.session, a),
+  commander_trash_list: () => core.trashList(),
+  commander_list: (a) => core.list(a),
+  commander_tail: (a) => core.tail(a),
+  commander_write: (a) => core.write(a.session, a),
+  commander_read: (a) => core.read(a.session, a),
+  commander_copy: (a) => core.copy(a.session, a),
+  commander_mkdir: (a) => core.mkdir(a.session, a),
+};
+
+const INSTRUCTIONS = 'Win_MCP_Commander does Windows work Claude cannot do directly (run batch/script files, read/write/copy files, make folders, delete/move/rename, screenshots). Put your session name in every call. Folders the owner blocked and the default protected paths are refused. Everywhere else, reading, writing, copying and making folders need no confirmation. Only delete (move to trash), move, rename and kill need the owner\'s chat confirmation first, then call with confirmed=true.';
+
+// Handle one request and return the response object (null for a notification). Shared by stdio and HTTP.
+async function dispatch(msg) {
+  const { id, method, params } = msg || {};
+  const isReq = id !== undefined && id !== null;
+  const reply = (r) => (isReq ? { jsonrpc: '2.0', id, ...r } : null);
+  try {
+    if (method === 'initialize') {
+      return reply({ result: { protocolVersion: (params && params.protocolVersion) || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'Win_MCP_Commander', version: '0.6.0' }, instructions: INSTRUCTIONS } });
+    }
+    if (method === 'ping') return reply({ result: {} });
+    if (method === 'tools/list') return reply({ result: { tools: TOOLS } });
+    if (method === 'tools/call') {
+      reloadPolicyIfChanged();
+      const h = HANDLERS[params && params.name];
+      if (!h) return reply({ error: { code: -32602, message: 'unknown tool: ' + (params && params.name) } });
+      const out = await h(params.arguments || {});
+      const content = [{ type: 'text', text: JSON.stringify(out, null, 2) }];
+      if (params.name === 'commander_screenshot' && out && out.ok && out.path) {
+        content.push({ type: 'image', data: fs.readFileSync(out.path).toString('base64'), mimeType: 'image/png' });
+      }
+      return reply({ result: { content, isError: out && out.ok === false } });
+    }
+    if (isReq) return reply({ error: { code: -32601, message: 'unsupported method: ' + method } });
+    return null;
+  } catch (e) {
+    return reply({ result: { content: [{ type: 'text', text: 'internal error: ' + e.message }], isError: true } });
+  }
+}
+
+const useHttp = process.argv.includes('--http') || process.env.COMMANDER_HTTP === '1';
+
+if (!useHttp) {
+  // stdio mode: for local clients such as Claude Desktop
+  const rl = readline.createInterface({ input: process.stdin });
+  rl.on('line', async (line) => {
+    if (!line.trim()) return;
+    let msg; try { msg = JSON.parse(line); } catch { return; }
+    const r = await dispatch(msg);
+    if (r) process.stdout.write(JSON.stringify(r) + '\n');
+  });
+  rl.on('close', () => process.exit(0));
+  process.stderr.write(`Win_MCP_Commander MCP server started (stdio, ${allowLabel}, data ${cfg.dataDir})\n`);
+} else {
+  // HTTP mode (remote connector): listens on 127.0.0.1 only and serves only requests with the right shared-key header.
+  // Outside requests arrive only via Cloudflare Worker (OAuth check) -> tunnel -> this server.
+  const { startHttp } = await import('./http.mjs');
+  const key = process.env.COMMANDER_HTTP_KEY || cfg.httpKey;
+  const port = Number(process.env.COMMANDER_HTTP_PORT || cfg.httpPort || 8787);
+  if (!key || String(key).length < 24) { process.stderr.write('HTTP mode needs a shared key of at least 24 characters (COMMANDER_HTTP_KEY or httpKey in the config).\n'); process.exit(1); }
+  startHttp({ dispatch, key, port }).then((srv) => {
+    process.stderr.write(`Win_MCP_Commander MCP server started (HTTP 127.0.0.1:${srv.address().port}, ${allowLabel})\n`);
+  });
+}

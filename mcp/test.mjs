@@ -39,6 +39,11 @@ await until(() => core.status(S, r.job_id).state === 'done');
 let st = core.status(S, r.job_id);
 ok('정상 종료 exit 0', st.state === 'done' && st.exit_code === 0, JSON.stringify(st));
 ok('stdout에 인자(띄어쓰기/한글) 그대로', fs.readFileSync(st.stdout, 'utf8').includes('hello 세션 확인_ABC'));
+const tj = core.tail({ session: S, job_id: r.job_id });
+ok('tail by job_id reads protected stdout', tj.ok && tj.text.includes('hello 세션 확인_ABC'), JSON.stringify(tj));
+ok('read by job_id works', core.read(S, { job_id: r.job_id }).text.includes('hello'));
+ok('job_id of another session refused', core.tail({ session: 'other', job_id: r.job_id }).ok === false);
+ok('direct protected path still refused', core.tail({ session: S, path: st.stdout }).ok === false);
 ok('result.json 기록', fs.existsSync(path.join(data, 'results', r.job_id, 'result.json')));
 
 console.log('[3] 동시 실행 / 자원 잠금');

@@ -600,12 +600,14 @@ export function createCore(cfg) {
 
   function read(session, a) {
     if (!session) return rej('session is required');
-    if (!underRoot(a.path)) return rej(why(a.path) || 'Path not allowed: ' + a.path);
+    const jo = jobOutput({ ...a, session });
+    if (jo && jo.err) return jo.err;
+    if (jo) a = { ...a, path: jo.path };
+    else if (!underRoot(a.path)) return rej(why(a.path) || 'Path not allowed: ' + a.path);
     let st; try { st = fs.statSync(a.path); } catch { return rej('Not found: ' + a.path); }
     if (!st.isFile()) return rej('Not a file: ' + a.path);
     const full = path.resolve(a.path);
-    const az = authorize(session, 'read', [full], a);
-    if (az.err) return az.err;
+    if (!jo) { const az = authorize(session, 'read', [full], a); if (az.err) return az.err; }
     const offset = Math.max(0, Number(a.offset) || 0);
     const length = Math.min(Math.max(1, Number(a.length) || 65536), 1048576);
     const take = Math.max(0, Math.min(length, st.size - offset));
@@ -666,8 +668,21 @@ export function createCore(cfg) {
     return { ok: true, total: infos.length, entries: infos.slice(0, max).map(({ t, ...r }) => r) };
   }
 
+  // job output files live in the protected data folder: allow reading them only through the owner's own job_id
+  function jobOutput(a) {
+    if (!a.job_id) return null;
+    const o = own(a.session, a.job_id);
+    if (o.err) return { err: o.err };
+    const f = a.stream === 'stderr' ? o.job.stderrPath : o.job.stdoutPath;
+    if (!f || !fs.existsSync(f)) return { err: rej('no ' + (a.stream === 'stderr' ? 'stderr' : 'stdout') + ' file for job ' + a.job_id) };
+    return { path: f };
+  }
+
   function tail(a) {
-    if (!underRoot(a.path)) return rej(why(a.path) || 'path not allowed: ' + a.path);
+    const jo = jobOutput(a);
+    if (jo && jo.err) return jo.err;
+    if (jo) a = { ...a, path: jo.path };
+    else if (!underRoot(a.path)) return rej(why(a.path) || 'path not allowed: ' + a.path);
     if (!fs.existsSync(a.path) || !fs.statSync(a.path).isFile()) return rej('not a file or does not exist: ' + a.path);
     const n = Math.min(Number(a.lines) || 50, 500);
     const st = fs.statSync(a.path);

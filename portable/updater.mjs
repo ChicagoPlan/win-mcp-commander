@@ -19,7 +19,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-export const SHELL_VERSION = '0.4.0';
+export const SHELL_VERSION = '0.4.1';
 export const SHELL_API = 1;
 export const DEFAULT_UPDATE_BASE = 'https://github.com/ChicagoPlan/win-mcp-commander/releases/latest/download';
 export const LIMITS = { file: 2 * 1024 * 1024, total: 10 * 1024 * 1024, count: 50 };

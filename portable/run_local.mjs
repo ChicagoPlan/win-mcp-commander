@@ -70,15 +70,21 @@ function start() {
     if (o.id !== undefined) { const id = `__wmc_hs${n++}`; s.replaying.add(id); o.id = id; c.stdin.write(JSON.stringify(o) + '\n'); } else c.stdin.write(h + '\n');
   }
   for (const l of inflight.values()) c.stdin.write(l + '\n');
-  if (s.probation && handshake.length) {
-    c.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: PROBE, method: 'ping' }) + '\n');
-    s.timer = setInterval(() => {
-      if (s.done) return;
-      const up = Date.now() - s.t0;
-      if (!s.healthy && up >= HEALTH_MS) { s.done = true; markBad(s.ver, 'no answer in time'); try { c.kill(); } catch {} }
-      else if (s.healthy && up >= COMMIT_MS) { s.done = true; commit(s.ver); }
-    }, 1000);
-  }
+  if (handshake.length) beginProbation(s);
+}
+// Starts the probation check of a new core. It needs the client handshake first, so a core that is picked
+// when the launcher itself starts (Claude Desktop restart) begins probation when the handshake arrives.
+// (Before 0.4.1 that case never started the check, so the core stayed "pending" forever.)
+function beginProbation(s) {
+  if (!s || !s.probation || s.done || s.timer) return;
+  s.t0 = Date.now();
+  try { s.c.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: PROBE, method: 'ping' }) + '\n'); } catch {}
+  s.timer = setInterval(() => {
+    if (s.done) return;
+    const up = Date.now() - s.t0;
+    if (!s.healthy && up >= HEALTH_MS) { s.done = true; markBad(s.ver, 'no answer in time'); try { s.c.kill(); } catch {} }
+    else if (s.healthy && up >= COMMIT_MS) { s.done = true; commit(s.ver); }
+  }, 1000);
 }
 function restart() { setTimeout(() => { if (!stopping) start(); }, 300); }
 
@@ -90,6 +96,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     if (o.id !== undefined && o.method) inflight.set(o.id, line);
   }
   try { child.c.stdin.write(line + '\n'); } catch {}
+  if (o && o.method === 'notifications/initialized') beginProbation(child);
 });
 process.stdin.on('end', () => shutdown());
 

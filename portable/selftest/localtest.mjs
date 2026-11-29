@@ -40,4 +40,13 @@ r = await tool(c); ok(!r.error && r.result, 'after live swap: tools answer witho
 await sleep(5500);
 ok(st().current === '9.9.8' && st().pending === null, 'good core committed as current: ' + JSON.stringify(st()));
 c.p.kill();
+// 3) good core pending when the launcher itself starts (client restart) -> probation still runs and commits
+stage('9.9.7', true); stage('9.9.9b', true); setState({ current: '9.9.8', previous: null, pending: '9.9.9b', bad: [] });
+c = run();
+await sleep(500);
+await c.call('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 't', version: '1' } }); c.note('notifications/initialized');
+r = await tool(c); ok(!r.error && r.result, 'pending core at launcher start: tools answer');
+await sleep(5500);
+ok(st().current === '9.9.9b' && st().pending === null, 'pending core at launcher start is committed: ' + JSON.stringify(st()));
+c.p.kill();
 console.log(fail ? `FAILED ${fail}` : 'ALL OK'); fs.rmSync(H, { recursive: true, force: true }); process.exit(fail ? 1 : 0);

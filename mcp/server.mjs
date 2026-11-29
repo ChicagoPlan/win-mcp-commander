@@ -36,8 +36,8 @@ const CONFIRMED = { type: 'boolean', description: 'true only after the owner con
 const obj = (properties, required) => ({ type: 'object', properties, required });
 
 const TOOLS = [
-  { name: 'commander_run', description: 'Run a .bat/.ps1 (outside the blocked folders) in the background. Returns a job_id immediately without waiting. Jobs given the same lock name (e.g. "inventor") run one after another; different or no lock runs concurrently. Always set a lock for a resource that must run one at a time. Check progress/results with commander_status.',
-    inputSchema: obj({ session: SESSION, script: { type: 'string', description: 'Full path of the .bat/.ps1 to run (outside blocked folders)' }, args: { type: 'string', description: 'Arguments (optional)' }, lock: { type: 'string', description: 'Resource lock name (optional)' }, timeout_sec: { type: 'number', description: 'Time limit in seconds. Passing it only marks the job; it is not killed. Default 1800' }, stall_sec: { type: 'number', description: 'Seconds without output change before the job is judged a suspected stall' }, logfile: { type: 'string', description: 'Progress log file (optional)' }, watch_dir: { type: 'string', description: 'Folder whose changed files should be tracked (optional)' }, watch_procs: { type: 'array', items: { type: 'string' }, description: 'Process names to include in CPU/responsiveness checks (e.g. ["Inventor"]). Checked only; never killed' } }, ['session', 'script']) },
+  { name: 'commander_run', description: 'Run a .bat/.ps1 (outside the blocked folders) in the background. Returns a job_id immediately, or, with wait_sec, waits up to that many seconds and returns the finished result (exit code, tail of stdout/stderr, verdict) in the same call. Jobs given the same lock name (e.g. "inventor") run one after another; different or no lock runs concurrently. Always set a lock for a resource that must run one at a time. Check progress/results with commander_status.',
+    inputSchema: obj({ session: SESSION, script: { type: 'string', description: 'Full path of the .bat/.ps1 to run (outside blocked folders)' }, args: { type: 'string', description: 'Arguments (optional)' }, label: { type: 'string', description: 'Short Korean label shown in the owner notification (max 40 chars, no paths or secrets). Default: the session name' }, lock: { type: 'string', description: 'Resource lock name (optional)' }, timeout_sec: { type: 'number', description: 'Time limit in seconds. Passing it only marks the job; it is not killed. Default 1800' }, stall_sec: { type: 'number', description: 'Seconds without output change before the job is judged a suspected stall' }, logfile: { type: 'string', description: 'Progress log file (optional)' }, wait_sec: { type: 'number', description: 'Wait up to this many seconds (max 600) for the job to finish and return its result directly. Use for short jobs to avoid extra status/tail calls' }, tail_lines: { type: 'number', description: 'With wait_sec: lines of stdout/stderr to include (default 20)' }, notify: { type: 'string', enum: ['finish', 'blocked', 'both', 'none'], description: 'Send a short notification to the owner (needs a "notify" section in the config): when the job finishes, when it looks stuck (once), or both. Default none. Useful for long unattended jobs; not needed with wait_sec' }, watch_dir: { type: 'string', description: 'Folder whose changed files should be tracked (optional)' }, watch_procs: { type: 'array', items: { type: 'string' }, description: 'Process names to include in CPU/responsiveness checks (e.g. ["Inventor"]). Checked only; never killed' } }, ['session', 'script']) },
   { name: 'commander_status', description: 'Return a job\'s state and a verdict (CPU growth, unresponsive windows, window titles, output changes, plus verdict and evidence). When a job is slow or looks stuck, judge from verdict and evidence: if "normal delay", wait; if "suspected waiting on a dialog" / "suspected stall" / "not responding", check the screen with commander_screenshot, tell the owner, and get confirmation before acting (commander_kill). This tool changes nothing.',
     inputSchema: obj({ session: SESSION, job_id: { type: 'string' } }, ['session', 'job_id']) },
   { name: 'commander_jobs', description: 'List the jobs started by my session (state, start/end time, result file path).', inputSchema: obj({ session: SESSION }, ['session']) },
@@ -62,12 +62,19 @@ const TOOLS = [
     inputSchema: obj({ session: SESSION, path: { type: 'string' }, job_id: { type: 'string' }, stream: { type: 'string', enum: ['stdout', 'stderr'] }, offset: { type: 'number' }, length: { type: 'number' }, encoding: { type: 'string', enum: ['utf8', 'cp949', 'base64'] } }, ['session']) },
   { name: 'commander_copy', description: 'Copy a file or folder (never overwrites; the destination must not exist). Protected items inside a folder are skipped.',
     inputSchema: obj({ session: SESSION, src: { type: 'string' }, dst: { type: 'string', description: 'new full path' } }, ['session', 'src', 'dst']) },
+  { name: 'commander_notify', description: 'Send a short notification (max 200 characters) to the owner through the channel set in the config (Windows toast, ntfy, webhook or Telegram). Use it when work is finished or blocked and the owner is away. Never put paths, file contents or secrets in the text. test=true sends a test message; info=true shows which channel is configured without sending.',
+    inputSchema: obj({ session: SESSION, text: { type: 'string', description: 'Short message (no paths or contents)' }, title: { type: 'string' }, test: { type: 'boolean' }, info: { type: 'boolean' } }, ['session']) },
   { name: 'commander_mkdir', description: 'Create a folder (parents included). Succeeds without change if it already exists.',
     inputSchema: obj({ session: SESSION, path: { type: 'string' } }, ['session', 'path']) },
 ];
 
 const HANDLERS = {
-  commander_run: (a) => core.run(a.session, a),
+  commander_run: async (a) => {
+    const r = core.run(a.session, a);
+    const w = Math.min(Math.max(Number(a.wait_sec) || 0, 0), 600);
+    if (!r.ok || !w) return r;
+    return core.waitResult(a.session, r.job_id, w, Number(a.tail_lines) || 20);
+  },
   commander_status: (a) => core.status(a.session, a.job_id),
   commander_jobs: (a) => core.jobList(a.session),
   commander_kill: (a) => core.kill(a.session, a.job_id, a.confirmed),
@@ -79,10 +86,17 @@ const HANDLERS = {
   commander_trash_list: () => core.trashList(),
   commander_list: (a) => core.list(a),
   commander_tail: (a) => core.tail(a),
-  commander_write: (a) => core.write(a.session, a),
+  commander_write: (a) => {
+    const r = core.write(a.session, a);
+    if (r && r.ok && /\.(bat|cmd)$/i.test(String(a.path || '')) && /[^\x00-\x7F]/.test(String(a.content || '')) && (a.encoding || 'utf8') === 'utf8') {
+      r.warning = 'This batch file contains non-ASCII text saved as UTF-8. cmd.exe may misread it (Korean paths/messages). Keep .bat files ASCII-only and pass Korean paths from a .mjs/.ps1 (utf8bom) wrapper.';
+    }
+    return r;
+  },
   commander_read: (a) => core.read(a.session, a),
   commander_copy: (a) => core.copy(a.session, a),
   commander_mkdir: (a) => core.mkdir(a.session, a),
+  commander_notify: (a) => core.notify(a.session, a),
 };
 
 const INSTRUCTIONS = 'Win_MCP_Commander does Windows work Claude cannot do directly (run batch/script files, read/write/copy files, make folders, delete/move/rename, screenshots). Put your session name in every call. Folders the owner blocked and the default protected paths are refused. Everywhere else, reading, writing, copying and making folders need no confirmation. Only delete (move to trash), move, rename and kill need the owner\'s chat confirmation first, then call with confirmed=true.';

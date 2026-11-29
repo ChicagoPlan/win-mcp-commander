@@ -6,11 +6,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
+import { createNotifier } from './notify.mjs';
 
 const isWin = process.platform === 'win32';
 const norm = (p) => (isWin ? p.toLowerCase() : p);
 const pad = (n) => String(n).padStart(2, '0');
 export const fmt = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+const durKo = (s) => { s = Math.max(0, Math.round(Number(s) || 0)); if (s < 60) return s + '초'; if (s < 3600) return Math.floor(s / 60) + '분 ' + (s % 60) + '초'; return Math.floor(s / 3600) + '시간 ' + Math.floor((s % 3600) / 60) + '분'; };
 const rej = (error) => ({ ok: false, status: 'rejected', error });
 const NEED_CONFIRM = 'High-risk action: ask the owner in chat first, then call again with confirmed=true';
 
@@ -171,6 +173,7 @@ export function createCore(cfg) {
   const exts = cfg.allowedExt || ['.bat', '.ps1'];
   const sampleMs = cfg.sampleMs || 15000;
   const minSpanSec = cfg.minSpanSec === undefined ? 20 : cfg.minSpanSec;
+  const blockedCheckMs = cfg.blockedCheckMs || 60000;
   fs.mkdirSync(path.join(dataDir, 'results'), { recursive: true });
   const manifestPath = path.join(dataDir, 'trash-manifest.jsonl');
   const jobs = new Map();
@@ -178,7 +181,10 @@ export function createCore(cfg) {
 
   // Policy (allow/deny lists) can be reloaded while running: reloadPolicy(newCfg) keeps running jobs untouched.
   let allowAll = true; let allowRoots = []; let denyAll = [];
+  let notifyCfg = cfg.notify;
+  const notifier = cfg.notifier || createNotifier(() => notifyCfg);
   function applyPolicy(c) {
+    notifyCfg = c.notify;
     const rawAllow = Array.isArray(c.allowRoots) && c.allowRoots.length ? c.allowRoots : ['*'];
     allowAll = rawAllow.includes('*');
     allowRoots = allowAll ? [] : rawAllow.map((r) => path.resolve(r));
@@ -267,7 +273,7 @@ export function createCore(cfg) {
     job.known.add(job.child.pid);
     job.child.on('error', (e) => finish(job, null, 'error: ' + e.message));
     job.child.on('exit', (code, signal) => finish(job, code, signal));
-    job.sampler = setInterval(() => sample(job), sampleMs);
+    job.sampler = setInterval(() => { sample(job); checkBlocked(job); }, sampleMs);
     job.sampler.unref();
     job.timer = setTimeout(() => { job.timedOut = true; }, job.timeoutSec * 1000); // when the time limit passes, only mark it; do not kill
     job.timer.unref();
@@ -287,6 +293,27 @@ export function createCore(cfg) {
     }
     try { fs.writeFileSync(path.join(dataDir, 'results', job.id, 'result.json'), JSON.stringify(summary(job), null, 2)); } catch { /* ignore */ }
     release(job);
+    if (job.notifyMode === 'finish' || job.notifyMode === 'both') {
+      const ok = job.state === 'done' && job.exitCode === 0;
+      const what = job.killed ? '강제 종료됨' : (job.state === 'error' ? '실행 오류' : (ok ? '정상 종료' : '오류로 종료(종료 코드 ' + job.exitCode + ')'));
+      const secs = Math.round((job.endedAt.getTime() - (job.startedAt || job.createdAt).getTime()) / 1000);
+      notifier.send(`${job.label || job.session} · ${what} · 소요 ${durKo(secs)}`, { title: ok ? '작업 완료' : '작업 확인 필요' }).catch(() => {});
+    }
+  }
+
+  // Blocked-job alert: about once a minute, judge the job; send one alert when it looks stuck (never repeated for the same job).
+  function checkBlocked(job) {
+    if (job.blockedSent || (job.notifyMode !== 'blocked' && job.notifyMode !== 'both')) return;
+    job.ticks += 1;
+    if (job.ticks % Math.max(1, Math.round(blockedCheckMs / sampleMs)) !== 0) return;
+    let v = '';
+    try { v = String(status(job.session, job.id).verdict || ''); } catch { return; }
+    if (/stall|not responding|dialog/.test(v)) {
+      job.blockedSent = true;
+      const why = /not responding/.test(v) ? '프로그램이 응답하지 않음' : (/dialog/.test(v) ? '창이 확인을 기다리는 듯함' : '진행이 멈춘 듯함');
+      const secs = Math.round((Date.now() - (job.startedAt || job.createdAt).getTime()) / 1000);
+      notifier.send(`${job.label || job.session} · ${why} · ${durKo(secs)} 경과`, { title: '작업 확인 필요' }).catch(() => {});
+    }
   }
 
   function acquire(job) {
@@ -340,6 +367,40 @@ export function createCore(cfg) {
     return { job: j };
   };
 
+
+  // decode job output: UTF-8 when valid, otherwise CP949 (Korean Windows batch output)
+  const decodeAuto = (buf) => { try { return new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch { return new TextDecoder('euc-kr').decode(buf); } };
+  const tailText = (file, lines, maxChars) => {
+    try {
+      const st = fs.statSync(file); const take = Math.min(st.size, 65536);
+      const fd = fs.openSync(file, 'r'); const buf = Buffer.alloc(take);
+      try { fs.readSync(fd, buf, 0, take, st.size - take); } finally { fs.closeSync(fd); }
+      let t = decodeAuto(buf).split(/\r?\n/); while (t.length && t[t.length - 1] === '') t.pop();
+      let out = t.slice(-lines).join('\n'); if (out.length > maxChars) out = out.slice(-maxChars);
+      return out;
+    } catch { return ''; }
+  };
+  // run + wait: one compact result instead of separate status / tail calls
+  async function waitResult(session, id, waitSec, tailLines) {
+    const deadline = Date.now() + waitSec * 1000;
+    let st;
+    for (;;) {
+      st = status(session, id);
+      if (!st.ok || (st.state !== 'running' && st.state !== 'queued')) break;
+      if (Date.now() >= deadline) break;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    if (!st.ok) return st;
+    const o = own(session, id); const j = o.job;
+    const done = st.state !== 'running' && st.state !== 'queued';
+    const rep = { ok: true, job_id: id, state: st.state, finished: done, exit_code: st.exit_code, timed_out: st.timed_out, verdict: st.verdict };
+    if (!done) { rep.note = 'Still running after ' + waitSec + 's. Use commander_status for the verdict, commander_tail with job_id for output.'; if (st.elapsed_sec !== undefined) rep.elapsed_sec = st.elapsed_sec; }
+    const n = Math.min(Math.max(tailLines || 20, 1), 200);
+    if (j && j.stdoutPath) rep.stdout_tail = tailText(j.stdoutPath, n, 6000);
+    if (j && j.stderrPath) { const e = tailText(j.stderrPath, n, 3000); if (e) rep.stderr_tail = e; }
+    return rep;
+  }
+
   // ---------------- public API: run / check / kill
   function run(session, a) {
     if (!session) return rej('session (the calling session name) is required');
@@ -349,6 +410,8 @@ export function createCore(cfg) {
     const id = 'J' + Date.now().toString(36) + crypto.randomBytes(2).toString('hex');
     const job = {
       id, session, script, args: a.args || '', lock: a.lock || '', timeoutSec: a.timeout_sec || 1800, stallSec: a.stall_sec || 0,
+      notifyMode: ['finish', 'blocked', 'both'].includes(a.notify) ? a.notify : 'none', blockedSent: false, ticks: 0,
+      label: String(a.label || '').replace(/[\r\n]+/g, ' ').slice(0, 40),
       logfile: a.logfile || '', watchDir: a.watch_dir || '', watchProcs: Array.isArray(a.watch_procs) ? a.watch_procs : [],
       state: 'queued', createdAt: new Date(), samples: [], known: new Set(), killed: false, timedOut: false,
     };
@@ -698,5 +761,14 @@ export function createCore(cfg) {
     return { ok: true, size: st.size, modified: fmt(st.mtime), text: joined };
   }
 
-  return { run, status, jobList, kill, screenshot, trash, move, rename, restore, trashList, list, tail, write, read, copy, mkdir, _underRoot: underRoot, _strictUnder: strictUnder, _isProtected: isProtected, reloadPolicy: applyPolicy };
+  async function notify(session, a) {
+    if (!session) return rej('session (the calling session name) is required');
+    if (a && a.info) return { ok: true, ...notifier.describe() };
+    const text = a && a.text ? String(a.text) : (a && a.test ? '윈커맨더 알림 시험입니다. 이 메시지가 보이면 정상입니다.' : '');
+    if (!text) return rej('text is required (or test=true, or info=true)');
+    audit({ session, action: 'notify', targets: [], confirmed: false, outcome: 'done' });
+    return notifier.send(text, { title: a.title });
+  }
+
+  return { run, notify, waitResult, status, jobList, kill, screenshot, trash, move, rename, restore, trashList, list, tail, write, read, copy, mkdir, _underRoot: underRoot, _strictUnder: strictUnder, _isProtected: isProtected, reloadPolicy: applyPolicy };
 }

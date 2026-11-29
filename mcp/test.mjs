@@ -44,6 +44,11 @@ ok('tail by job_id reads protected stdout', tj.ok && tj.text.includes('hello 세
 ok('read by job_id works', core.read(S, { job_id: r.job_id }).text.includes('hello'));
 ok('job_id of another session refused', core.tail({ session: 'other', job_id: r.job_id }).ok === false);
 ok('direct protected path still refused', core.tail({ session: S, path: st.stdout }).ok === false);
+const wr = await core.waitResult(S, r.job_id, 5, 5);
+ok('waitResult returns finished compact result', wr.ok && wr.finished === true && wr.exit_code === 0 && wr.stdout_tail.includes('hello 세션 확인_ABC'), JSON.stringify(wr));
+const r2 = core.run(S, { script: sh.hello, args: '"wait test"' });
+const wr2 = await core.waitResult(S, r2.job_id, 10, 5);
+ok('run+wait finishes within wait', wr2.finished === true && wr2.stdout_tail.includes('wait test'), JSON.stringify(wr2));
 ok('result.json 기록', fs.existsSync(path.join(data, 'results', r.job_id, 'result.json')));
 
 console.log('[3] 동시 실행 / 자원 잠금');
@@ -168,7 +173,7 @@ srv.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initiali
 rpc(2, 'tools/list', {});
 await until(() => replies.has(2));
 const names = replies.get(2).result.tools.map((x) => x.name);
-ok('도구 16개 노출', names.length === 16 && names.includes('commander_run') && names.includes('commander_write') && !names.includes('commander_approvals'), names.join());
+ok('도구 17개 노출', names.length === 17 && names.includes('commander_notify') && names.includes('commander_run') && names.includes('commander_write') && !names.includes('commander_approvals'), names.join());
 ok('모든 도구에 session 필수', replies.get(2).result.tools.filter((x) => x.name !== 'commander_screenshot' || true).every((x) => x.inputSchema.required.includes('session')));
 rpc(3, 'tools/call', { name: 'commander_run', arguments: { session: S, script: sh.hello, args: 'mcp' } });
 await until(() => replies.has(3));
@@ -218,6 +223,65 @@ console.log('[11] 파일 도구 (금지 폴더 밖은 전부 허용, 삭제·이
   ok('활동 기록에 done/needs_approval/confirmed 기록', /"outcome":"done"/.test(logTxt) && /"outcome":"needs_approval"/.test(logTxt) && /"outcome":"confirmed"/.test(logTxt));
   const cb = createCore({ allowRoots: ['*'], denyDefaults: false, denyRoots: [path.join(wr, 'blocked')], dataDir: path.join(tmp, 'adata2') });
   ok('금지 폴더는 쓰기·읽기·복사 모두 거부', cb.write(S, { path: path.join(wr, 'blocked', 'z.txt'), content: 'z' }).ok === false && cb.read(S, { path: w(path.join(wr, 'blocked', 's.txt'), 's') }).ok === false && cb.copy(S, { src: cpSrc, dst: path.join(wr, 'blocked', 'c.txt') }).ok === false);
+}
+
+
+console.log('[알림] notify 모듈');
+{
+  const { createNotifier } = await import('./notify.mjs');
+  const calls = [];
+  const okFetch = async (url, init) => { calls.push({ url, init }); return { ok: true, status: 200 }; };
+  const badFetch = async () => { throw new Error('connect failed https://api.telegram.org/botSECRET-TOKEN-123/sendMessage'); };
+  const tokFile = path.join(tmp, '__KEY__tg.txt'); fs.writeFileSync(tokFile, '﻿SECRET-TOKEN-123\n');
+  const hookFile = path.join(tmp, '__KEY__hook.txt'); fs.writeFileSync(hookFile, 'https://hooks.example.com/SECRET-HOOK-999');
+
+  ok('설정 없으면 안내 오류', (await createNotifier(undefined).send('x')).ok === false);
+  ok('알 수 없는 종류 거부', (await createNotifier({ type: 'foo' }, { fetch: okFetch }).send('x')).ok === false);
+  const nt = createNotifier({ type: 'ntfy', topic: 'my topic/1' }, { fetch: okFetch });
+  const r1 = await nt.send('hello\nworld', { title: 'T' });
+  ok('ntfy 전송: 주소·제목·본문(줄바꿈 제거)', r1.ok && calls.at(-1).url === 'https://ntfy.sh/my%20topic%2F1' && calls.at(-1).init.headers.Title === 'T' && calls.at(-1).init.body === 'hello world');
+  const tg = createNotifier({ type: 'telegram', token_file: tokFile, chat_id: 42 }, { fetch: okFetch });
+  const r2 = await tg.send('hi');
+  ok('telegram 전송: 파일에서 토큰(BOM 제거), chat_id 문자열', r2.ok && calls.at(-1).url === 'https://api.telegram.org/botSECRET-TOKEN-123/sendMessage' && JSON.parse(calls.at(-1).init.body).chat_id === '42');
+  ok('결과·설정 요약에 토큰이 없음', !JSON.stringify(r2).includes('SECRET') && !JSON.stringify(tg.describe()).includes('SECRET') && tg.describe().token_set === true);
+  const tgBad = await createNotifier({ type: 'telegram', token_file: tokFile, chat_id: 1 }, { fetch: badFetch }).send('hi');
+  ok('전송 실패 시 오류 문구에서 토큰 가림', tgBad.ok === false && !tgBad.error.includes('SECRET-TOKEN-123') && tgBad.error.includes('***'));
+  ok('telegram 토큰/채팅 누락 거부', (await createNotifier({ type: 'telegram', chat_id: 1 }, { fetch: okFetch }).send('x')).ok === false && (await createNotifier({ type: 'telegram', token: 'abcd1234' }, { fetch: okFetch }).send('x')).ok === false);
+  const wh = createNotifier({ type: 'webhook', url_file: hookFile }, { fetch: okFetch });
+  const r3 = await wh.send('done', { title: 'Job' });
+  const wb = JSON.parse(calls.at(-1).init.body);
+  ok('webhook: Slack(text)·Discord(content) 둘 다 담음', r3.ok && calls.at(-1).url.endsWith('SECRET-HOOK-999') && wb.text === 'Job: done' && wb.content === 'Job: done' && !JSON.stringify(wh.describe()).includes('SECRET'));
+  ok('HTTP 오류 응답은 실패로 처리', (await createNotifier({ type: 'ntfy', topic: 't' }, { fetch: async () => ({ ok: false, status: 403 }) }).send('x')).ok === false);
+  ok('문구 200자 제한', (await (async () => { await nt.send('a'.repeat(500)); return calls.at(-1).init.body.length; })()) === 200);
+  let ran = null;
+  const ts = createNotifier({ type: 'toast' }, { platform: 'win32', run: (cmd, args, env) => { ran = { cmd, env }; return { status: 0 }; } });
+  const r4 = await ts.send('hi "quote" $(x)', { title: 'Tt' });
+  ok('toast: 문구는 환경변수로만 전달(스크립트에 삽입 안 함)', r4.ok && ran.cmd === 'powershell.exe' && ran.env.WMC_TEXT === 'hi "quote" $(x)' && ran.env.WMC_TITLE === 'Tt');
+  ok('toast: Windows 아니면 거부', (await createNotifier({ type: 'toast' }, { platform: 'linux' }).send('x')).ok === false);
+}
+
+console.log('[알림] core 연동');
+{
+  const sent = [];
+  const fake = { send: async (t, o) => { sent.push({ t, o }); return { ok: true }; }, describe: () => ({ enabled: true, type: 'fake' }) };
+  const cn = createCore({ allowRoots: [root], denyDefaults: false, dataDir: path.join(tmp, 'ndata'), allowedExt: ['.sh'], sampleMs: 100, minSpanSec: 1, blockedCheckMs: 500, notifier: fake });
+  ok('commander_notify: text 없으면 거부', (await cn.notify(S, {})).ok === false);
+  ok('commander_notify: info는 보내지 않음', (await cn.notify(S, { info: true })).type === 'fake' && sent.length === 0);
+  ok('commander_notify: test 전송', (await cn.notify(S, { test: true })).ok && sent.length === 1);
+  ok('commander_notify: 세션 필수', (await cn.notify('', { text: 'x' })).ok === false);
+  const j1 = cn.run(S, { script: sh.nap1, notify: 'finish' });
+  ok('notify=finish: 종료 시 1회 알림(경로 없음)', await until(() => sent.length === 2, 6000) && /정상 종료 · 소요 \d+초$/.test(sent[1].t) && !sent[1].t.includes(root));
+  const before = sent.length;
+  const j2 = cn.run(S, { script: sh.nap1 });
+  await sleep(2200);
+  ok('notify 미지정이면 알림 없음', sent.length === before);
+  const j3 = cn.run(S, { script: sh.sleep, args: '30', notify: 'blocked', stall_sec: 1 });
+  ok('notify=blocked: 멈춘 작업은 1회만 알림', await until(() => sent.some((x) => /경과$/.test(x.t)), 9000, 200));
+  await sleep(1500);
+  ok('정체 알림은 같은 작업에 반복하지 않음', sent.filter((x) => /경과$/.test(x.t)).length === 1);
+  cn.kill(S, j3.job_id, true);
+  const nl = fs.readFileSync(path.join(tmp, 'ndata', 'approvals-log.jsonl'), 'utf8');
+  ok('notify 호출은 활동 기록에 남음', /"action":"notify"/.test(nl));
 }
 
 for (const j of core.jobList(S).jobs) if (j.state === 'running') core.kill(S, j.job_id, true);

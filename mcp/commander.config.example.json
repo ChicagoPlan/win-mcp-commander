@@ -2,5 +2,6 @@
   "allowRoots": ["*"],
   "denyRoots": [],
   "denyDefaults": true,
-  "dataDir": "C:\\AI\\Win_MCP_Commander\\data"
+  "dataDir": "C:\\AI\\Win_MCP_Commander\\data",
+  "notify": { "type": "toast" }
 }

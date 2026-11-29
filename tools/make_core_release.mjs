@@ -21,6 +21,7 @@ if (fs.existsSync(out) && fs.readdirSync(out).length) { console.error(`REFUSED: 
 
 const files = {
   'mcp/core.mjs': fs.readFileSync(path.join(src, 'core.mjs')),
+  'mcp/notify.mjs': fs.readFileSync(path.join(src, 'notify.mjs')),
   'mcp/http.mjs': fs.readFileSync(path.join(src, 'http.mjs')),
   'mcp/server.mjs': fs.readFileSync(path.join(src, 'server.mjs')),
   'mcp/package.json': Buffer.from('{"type":"module"}\n'),

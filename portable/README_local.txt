@@ -61,3 +61,9 @@ The list is re-read each time the menu opens. Without "remoteHostsDir" the menu 
 v0.9.7: UI auto-update. The tray icon, language strings and blocked-folders window now travel inside the signed core
 release (mcp/ui.json, applied by mcp/ui_sync.mjs on core start, old copies kept as *.bak_ui). The tray restarts by itself
 if it was running. Installer, launcher and node still need a new package. The tray title shows "WinCommander vX.Y.Z".
+
+v0.9.8: automatic updates (core 0.8.3). The core looks for a newer signed release by itself every few hours and installs it;
+the launcher switches with its probation check and automatic rollback. The tray no longer has "Check for updates".
+Optional settings in commander.config.json: "autoUpdate": false (turn off), "updateDelayMin": 60 (install a release only
+after it is this many minutes old; set 0 on one canary PC), "updateQuietHours": ["09:00-15:30"] (weekday local-time windows
+with no installs), "updateCheckHours": 4.

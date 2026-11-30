@@ -2,7 +2,7 @@
 # Builds dist/Win_MCP_Commander_local_<version>.zip (Claude Desktop stdio edition; no keys, no tunnel).
 set -e
 cd "$(dirname "$0")/.."
-VER=${1:-v0.9.7}
+VER=${1:-v0.9.8}
 OUT=dist_local/Win_MCP_Commander
 REV=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
 # mark builds made from uncommitted changes, so the banner never points at the wrong commit
@@ -18,7 +18,7 @@ for f in protect_folders.ps1 i18n.ps1; do printf '\357\273\277' > $OUT/$f && sed
 cp portable/README_local.txt $OUT/README.txt
 cp mcp/CORE_VERSION $OUT/app/CORE_VERSION
 for f in local_install.bat local_uninstall.bat unblock.bat protect_folders.bat update.bat tray_autostart_on.bat tray_autostart_off.bat; do sed 's/\r$//; s/$/\r/' "portable/$f" > "$OUT/$f"; done
-cp mcp/server.mjs mcp/core.mjs mcp/http.mjs mcp/notify.mjs mcp/ui_sync.mjs $OUT/app/mcp/
+cp mcp/server.mjs mcp/core.mjs mcp/http.mjs mcp/notify.mjs mcp/ui_sync.mjs mcp/auto_update.mjs $OUT/app/mcp/
 printf "%s\r\n" "$(tr -d "\r\n" < portable/UI_VERSION)" > $OUT/UI_VERSION.txt
 echo '{"type":"module"}' > $OUT/app/mcp/package.json
 printf "Win_MCP_Commander local edition (Claude Desktop) %s\r\n  core %s, source commit %s, built %s\r\n\r\n" "$VER" "$CORE" "$REV" "$BUILT" > $OUT/VERSION.txt

@@ -1,0 +1,21 @@
+// Automatic update decision tests: newer only, delay after release, quiet hours on weekdays, off switch, pending wait.
+import { decide, inQuiet, currentCore } from './auto_update.mjs';
+let pass = 0; let fail = 0;
+const ok = (n, c) => { if (c) { pass++; console.log('  ok  ' + n); } else { fail++; console.log('  FAIL ' + n); } };
+const now = Date.parse('2026-12-02T03:00:00Z');
+const m = (v, minAgo) => ({ version: v, created: new Date(now - minAgo * 60000).toISOString() });
+const cur = { ver: '0.8.2', pending: null };
+ok('새 판, 지연 0이면 설치', decide(m('0.8.3', 1), { updateDelayMin: 0 }, cur, now).install);
+ok('같은 판은 설치 안 함', !decide(m('0.8.2', 999), {}, cur, now).install);
+ok('옛 판은 설치 안 함', !decide(m('0.8.1', 999), {}, cur, now).install);
+ok('기본 60분 지연: 30분 전 판은 대기', !decide(m('0.8.3', 30), {}, cur, now).install);
+ok('기본 60분 지연: 61분 전 판은 설치', decide(m('0.8.3', 61), {}, cur, now).install);
+ok('끄면 설치 안 함', !decide(m('0.8.3', 999), { autoUpdate: false }, cur, now).install);
+ok('대기 중인 판이 있으면 기다림', !decide(m('0.8.3', 999), {}, { ver: '0.8.2', pending: '0.8.3' }, now).install);
+const wed10 = new Date(2026, 11, 2, 10, 0); const wed16 = new Date(2026, 11, 2, 16, 0); const sat10 = new Date(2026, 11, 5, 10, 0);
+ok('장중(평일 10시)은 조용한 시간', inQuiet(['09:00-15:30'], wed10));
+ok('장 마감 뒤는 아님', !inQuiet(['09:00-15:30'], wed16));
+ok('주말은 아님', !inQuiet(['09:00-15:30'], sat10));
+ok('설정 없으면 아님', !inQuiet(undefined, wed10));
+ok('설치 폴더 없으면 0.0.0', currentCore('/nonexistent').ver === '0.0.0');
+console.log(`\n결과: 통과 ${pass} / 실패 ${fail}`); process.exit(fail ? 1 : 0);

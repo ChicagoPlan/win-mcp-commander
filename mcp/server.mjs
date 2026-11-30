@@ -131,6 +131,8 @@ async function dispatch(msg) {
 }
 
 // UI auto-update (tray/language/blocked-folders window) shipped inside the core release. Runs once, a few seconds after start.
+// Automatic updates (no "check for updates" step): see auto_update.mjs. Settings in commander.config.json.
+import('./auto_update.mjs').then((a) => import('./ui_sync.mjs').then((u) => a.startAutoUpdate({ home: u.homeOf(here), cfgPath, log: (t) => process.stderr.write(t + '\n') }))).catch(() => {});
 setTimeout(() => { import('./ui_sync.mjs').then((m) => m.syncUi({ here, home: m.homeOf(here), log: (t) => process.stderr.write(t + '\n') })).catch(() => {}); }, 5000).unref();
 
 const useHttp = process.argv.includes('--http') || process.env.COMMANDER_HTTP === '1';

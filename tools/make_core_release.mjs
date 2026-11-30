@@ -35,6 +35,7 @@ const files = {
   'mcp/server.mjs': fs.readFileSync(path.join(src, 'server.mjs')),
   'mcp/package.json': Buffer.from('{"type":"module"}\n'),
   'mcp/ui_sync.mjs': fs.readFileSync(path.join(src, 'ui_sync.mjs')),
+  'mcp/auto_update.mjs': fs.readFileSync(path.join(src, 'auto_update.mjs')),
   'mcp/ui.json': uiBundle(),
 };
 fs.mkdirSync(out, { recursive: true });

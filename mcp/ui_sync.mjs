@@ -6,7 +6,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 
-export const UI_FILES = ['tray.ps1', 'i18n.ps1', 'protect_folders.ps1', 'UI_VERSION.txt'];
+export const UI_FILES = ['tray.ps1', 'i18n.ps1', 'protect_folders.ps1', 'UI_VERSION.txt', 'hub/hubrun.mjs', 'hub/relay.mjs'];
+// hub/* files are written only where a hub folder already exists (hub-connected PCs); they take effect when the hub runner restarts.
 
 // install folder: from the launcher (COMMANDER_PROTECT_HOME) or from where the core lives (app/mcp or core/versions/<v>/mcp)
 export function homeOf(here, env = process.env) {
@@ -33,7 +34,8 @@ export function syncUi({ here, home, restart = true, log = () => {} }) {
       for (const name of UI_FILES) {
         if (typeof ui.files[name] !== 'string') continue;
         const want = Buffer.from(ui.files[name], 'base64');
-        const target = path.join(home, name);
+        const target = path.join(home, ...name.split('/'));
+        if (name.includes('/') && !fs.existsSync(path.dirname(target))) continue;
         let cur = null; try { cur = fs.readFileSync(target); } catch { /* new file */ }
         if (cur && cur.equals(want)) continue;
         if (cur) fs.writeFileSync(target + '.bak_ui', cur);
@@ -43,7 +45,7 @@ export function syncUi({ here, home, restart = true, log = () => {} }) {
       }
     } finally { try { fs.closeSync(fd); } catch {} fs.rmSync(lock, { force: true }); }
     if (changed.length) log(`UI files updated to ${ui.version || '?'}: ${changed.join(', ')}`);
-    if (restart && process.platform === 'win32' && changed.some((n) => n !== 'UI_VERSION.txt' && n !== 'protect_folders.ps1')) restartTray(home);
+    if (restart && process.platform === 'win32' && changed.some((n) => n === 'tray.ps1' || n === 'i18n.ps1')) restartTray(home);
   } catch (e) { log('UI update skipped: ' + e.message); }
   return changed;
 }

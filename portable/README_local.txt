@@ -67,3 +67,8 @@ the launcher switches with its probation check and automatic rollback. The tray 
 Optional settings in commander.config.json: "autoUpdate": false (turn off), "updateDelayMin": 60 (install a release only
 after it is this many minutes old; set 0 on one canary PC), "updateQuietHours": ["09:00-15:30"] (weekday local-time windows
 with no installs), "updateCheckHours": 4.
+
+v0.9.9 (core 0.8.4): hub-connected PCs. hub\hubrun.mjs now follows core updates: when the local edition commits a new core,
+the hub's HTTP core restarts on it, so phone/hub requests use the same core as the Claude app. hub\hubrun.mjs and
+hub\relay.mjs travel in the signed core release too (applied where a hub folder exists, active after the next hub restart).
+The relay reads its hub address from hub\hub.url (no address is built into the code).

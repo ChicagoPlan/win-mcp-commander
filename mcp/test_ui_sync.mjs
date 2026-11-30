@@ -8,13 +8,17 @@ const home = path.join(root, 'Win_MCP_Commander_local'); const core = path.join(
 fs.mkdirSync(core, { recursive: true }); fs.mkdirSync(path.join(home, 'app', 'mcp'), { recursive: true });
 fs.writeFileSync(path.join(home, 'commander.config.json'), '{}'); fs.writeFileSync(path.join(home, 'tray.ps1'), 'old tray');
 const b = (s) => Buffer.from(s).toString('base64');
-fs.writeFileSync(path.join(core, 'ui.json'), JSON.stringify({ version: 'v0.9.7', files: { 'tray.ps1': b('new tray'), 'i18n.ps1': b('lang'), 'evil.bat': b('x'), '..\\x.ps1': b('x') } }));
+fs.writeFileSync(path.join(core, 'ui.json'), JSON.stringify({ version: 'v0.9.7', files: { 'tray.ps1': b('new tray'), 'i18n.ps1': b('lang'), 'evil.bat': b('x'), '..\\x.ps1': b('x'), 'hub/hubrun.mjs': b('hub code') } }));
 ok('설치 폴더 찾기(core/versions)', homeOf(core, {}) === home);
 ok('설치 폴더 찾기(app/mcp)', homeOf(path.join(home, 'app', 'mcp'), {}) === home);
 let c = syncUi({ here: core, home, restart: false });
+ok('허브 폴더가 없으면 허브 파일은 건너뜀', !fs.existsSync(path.join(home, 'hub')));
 ok('바뀐 파일만 복사', c.join() === 'tray.ps1,i18n.ps1' && fs.readFileSync(path.join(home, 'tray.ps1'), 'utf8') === 'new tray');
 ok('이전 파일은 .bak_ui로 보관', fs.readFileSync(path.join(home, 'tray.ps1.bak_ui'), 'utf8') === 'old tray');
 ok('목록 밖 이름은 무시', !fs.existsSync(path.join(home, 'evil.bat')) && !fs.existsSync(path.join(root, 'x.ps1')) && !UI_FILES.includes('evil.bat'));
+fs.mkdirSync(path.join(home, 'hub'));
+c = syncUi({ here: core, home, restart: false });
+ok('허브 폴더가 있으면 허브 파일 반영', c.join() === 'hub/hubrun.mjs' && fs.readFileSync(path.join(home, 'hub', 'hubrun.mjs'), 'utf8') === 'hub code');
 c = syncUi({ here: core, home, restart: false });
 ok('같으면 아무것도 안 함', c.length === 0);
 ok('ui.json 없으면 조용히 넘어감', syncUi({ here: path.join(home, 'app', 'mcp'), home, restart: false }).length === 0);

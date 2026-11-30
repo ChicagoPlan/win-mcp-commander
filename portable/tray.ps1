@@ -30,6 +30,40 @@ $applyLang = { $mDeny.Text = (T 'menu_deny'); $mUpd.Text = (T 'menu_update'); $m
 & $applyLang
 $mEn.Add_Click({ Set-Lang 'en'; & $applyLang })
 $mKo.Add_Click({ Set-Lang 'ko'; & $applyLang })
+
+# Remote desktop submenu (optional). Shown only when commander.config.json has "remoteHostsDir": a folder with
+# remote_hosts_Rev*.json = {"host":"rdp.example.com","devices":[{"name":"pc1","computer":"WINDOWS-NAME","port":61940}]}.
+# The highest Rev file wins, the list is re-read every time the menu opens, and this PC (computer == $env:COMPUTERNAME) is hidden.
+# Choosing a device runs: mstsc /v:host:port
+$mRemote = New-Object System.Windows.Forms.ToolStripMenuItem
+$mRemote.Text = (T 'menu_remote')
+$mRemote.Visible = $false
+$menu.Items.Insert(2, $mRemote)
+$buildRemote = {
+  $mRemote.Text = (T 'menu_remote')
+  $mRemote.DropDownItems.Clear()
+  $dir = $null
+  try { $dir = (Get-Content -LiteralPath $script:LangCfg -Raw -Encoding UTF8 | ConvertFrom-Json).remoteHostsDir } catch {}
+  $mRemote.Visible = [bool]$dir
+  if (-not $dir) { return }
+  try {
+    $f = Get-ChildItem -LiteralPath $dir -Filter 'remote_hosts_Rev*.json' -ErrorAction Stop | Sort-Object Name | Select-Object -Last 1
+    $j = Get-Content -LiteralPath $f.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+    foreach ($d in $j.devices) {
+      if ($d.computer -eq $env:COMPUTERNAME) { continue }
+      $target = '{0}:{1}' -f $j.host, $d.port
+      $it = New-Object System.Windows.Forms.ToolStripMenuItem
+      $it.Text = ('{0}   ({1})' -f $d.name, $target)
+      $it.Tag = $target
+      $it.Add_Click({ param($s, $e) Start-Process -FilePath 'mstsc.exe' -ArgumentList ('/v:' + $s.Tag) })
+      [void]$mRemote.DropDownItems.Add($it)
+    }
+    if ($mRemote.DropDownItems.Count -eq 0) { $z = $mRemote.DropDownItems.Add((T 'remote_none')); $z.Enabled = $false }
+  } catch {
+    $z = $mRemote.DropDownItems.Add((T 'remote_err')); $z.Enabled = $false
+  }
+}
+$menu.Add_Opening({ & $buildRemote })
 $ni.ContextMenuStrip = $menu
 
 $openDeny = { Start-Process powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-WindowStyle', 'Hidden', '-File', (Join-Path $here 'protect_folders.ps1')) }

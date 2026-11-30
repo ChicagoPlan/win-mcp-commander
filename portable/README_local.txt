@@ -51,3 +51,9 @@ Tools: commander_write, commander_read, commander_copy, commander_mkdir (plus th
 
 v0.9.0: all program messages, tool descriptions and job verdicts are now in English (core 0.7.0). New trash folders are
 named "trash" (existing Korean-named trash folders keep working). Build banner shows "+uncommitted" if built from uncommitted files.
+
+v0.9.6: tray icon > "Remote desktop" (optional). Set "remoteHostsDir" in commander.config.json to a folder that holds
+remote_hosts_Rev001.json (highest Rev wins), for example:
+  {"host":"rdp.example.com","devices":[{"name":"pc1","computer":"WINDOWS-COMPUTER-NAME","port":61940}]}
+The menu lists every device except this PC (matched by computer name); choosing one runs: mstsc /v:host:port.
+The list is re-read each time the menu opens. Without "remoteHostsDir" the menu stays hidden. Menu text follows the Language setting.

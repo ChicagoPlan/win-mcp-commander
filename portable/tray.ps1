@@ -16,7 +16,7 @@ $ni.Icon = [System.Drawing.SystemIcons]::Shield
 $ni.Text = 'Win_MCP_Commander'
 $ni.Visible = $true
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
-$title = $menu.Items.Add($(if ($ver) { $ver } else { 'Win_MCP_Commander' })); $title.Enabled = $false
+$short = 'WinCommander'; $uiv = ''; try { $uiv = (Get-Content -LiteralPath (Join-Path $here 'UI_VERSION.txt') -TotalCount 1 -Encoding UTF8).Trim() } catch {}; if ($uiv -match '^v\d+(\.\d+)+$') { $short += ' ' + $uiv } elseif ($ver -match 'v\d+(\.\d+)+') { $short += ' ' + $Matches[0] }; $title = $menu.Items.Add($short); $title.Enabled = $false   # short title keeps the menu narrow
 [void]$menu.Items.Add('-')
 $mDeny = $menu.Items.Add('')
 $mUpd = $menu.Items.Add('')
@@ -53,7 +53,7 @@ $buildRemote = {
       if ($d.computer -eq $env:COMPUTERNAME) { continue }
       $target = '{0}:{1}' -f $j.host, $d.port
       $it = New-Object System.Windows.Forms.ToolStripMenuItem
-      $it.Text = ('{0}   ({1})' -f $d.name, $target)
+      $it.Text = [string]$d.name   # address is not shown
       $it.Tag = $target
       $it.Add_Click({ param($s, $e) Start-Process -FilePath 'mstsc.exe' -ArgumentList ('/v:' + $s.Tag) })
       [void]$mRemote.DropDownItems.Add($it)

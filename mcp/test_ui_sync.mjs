@@ -1,0 +1,23 @@
+// UI auto-update tests: copies changed UI files into the install folder, keeps backups, ignores unknown names, idempotent.
+import fs from 'node:fs'; import path from 'node:path'; import os from 'node:os';
+import { syncUi, homeOf, UI_FILES } from './ui_sync.mjs';
+let pass = 0; let fail = 0;
+const ok = (n, c) => { if (c) { pass++; console.log('  ok  ' + n); } else { fail++; console.log('  FAIL ' + n); } };
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'uisync-'));
+const home = path.join(root, 'Win_MCP_Commander_local'); const core = path.join(home, 'core', 'versions', '0.8.2', 'mcp');
+fs.mkdirSync(core, { recursive: true }); fs.mkdirSync(path.join(home, 'app', 'mcp'), { recursive: true });
+fs.writeFileSync(path.join(home, 'commander.config.json'), '{}'); fs.writeFileSync(path.join(home, 'tray.ps1'), 'old tray');
+const b = (s) => Buffer.from(s).toString('base64');
+fs.writeFileSync(path.join(core, 'ui.json'), JSON.stringify({ version: 'v0.9.7', files: { 'tray.ps1': b('new tray'), 'i18n.ps1': b('lang'), 'evil.bat': b('x'), '..\\x.ps1': b('x') } }));
+ok('설치 폴더 찾기(core/versions)', homeOf(core, {}) === home);
+ok('설치 폴더 찾기(app/mcp)', homeOf(path.join(home, 'app', 'mcp'), {}) === home);
+let c = syncUi({ here: core, home, restart: false });
+ok('바뀐 파일만 복사', c.join() === 'tray.ps1,i18n.ps1' && fs.readFileSync(path.join(home, 'tray.ps1'), 'utf8') === 'new tray');
+ok('이전 파일은 .bak_ui로 보관', fs.readFileSync(path.join(home, 'tray.ps1.bak_ui'), 'utf8') === 'old tray');
+ok('목록 밖 이름은 무시', !fs.existsSync(path.join(home, 'evil.bat')) && !fs.existsSync(path.join(root, 'x.ps1')) && !UI_FILES.includes('evil.bat'));
+c = syncUi({ here: core, home, restart: false });
+ok('같으면 아무것도 안 함', c.length === 0);
+ok('ui.json 없으면 조용히 넘어감', syncUi({ here: path.join(home, 'app', 'mcp'), home, restart: false }).length === 0);
+ok('설치 폴더가 아니면 아무것도 안 함', syncUi({ here: core, home: path.join(root, 'nothing'), restart: false }).length === 0);
+fs.rmSync(root, { recursive: true, force: true });
+console.log(`\n결과: 통과 ${pass} / 실패 ${fail}`); process.exit(fail ? 1 : 0);

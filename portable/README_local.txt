@@ -55,5 +55,9 @@ named "trash" (existing Korean-named trash folders keep working). Build banner s
 v0.9.6: tray icon > "Remote desktop" (optional). Set "remoteHostsDir" in commander.config.json to a folder that holds
 remote_hosts_Rev001.json (highest Rev wins), for example:
   {"host":"rdp.example.com","devices":[{"name":"pc1","computer":"WINDOWS-COMPUTER-NAME","port":61940}]}
-The menu lists every device except this PC (matched by computer name); choosing one runs: mstsc /v:host:port.
+The menu lists every device name except this PC (matched by computer name); the address is not shown. Choosing one runs: mstsc /v:host:port.
 The list is re-read each time the menu opens. Without "remoteHostsDir" the menu stays hidden. Menu text follows the Language setting.
+
+v0.9.7: UI auto-update. The tray icon, language strings and blocked-folders window now travel inside the signed core
+release (mcp/ui.json, applied by mcp/ui_sync.mjs on core start, old copies kept as *.bak_ui). The tray restarts by itself
+if it was running. Installer, launcher and node still need a new package. The tray title shows "WinCommander vX.Y.Z".

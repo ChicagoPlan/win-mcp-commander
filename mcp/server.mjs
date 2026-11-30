@@ -130,6 +130,9 @@ async function dispatch(msg) {
   }
 }
 
+// UI auto-update (tray/language/blocked-folders window) shipped inside the core release. Runs once, a few seconds after start.
+setTimeout(() => { import('./ui_sync.mjs').then((m) => m.syncUi({ here, home: m.homeOf(here), log: (t) => process.stderr.write(t + '\n') })).catch(() => {}); }, 5000).unref();
+
 const useHttp = process.argv.includes('--http') || process.env.COMMANDER_HTTP === '1';
 
 if (!useHttp) {

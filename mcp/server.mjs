@@ -111,6 +111,11 @@ async function dispatch(msg) {
       return reply({ result: { protocolVersion: (params && params.protocolVersion) || '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'Win_MCP_Commander', version: '0.6.0' }, instructions: INSTRUCTIONS } });
     }
     if (method === 'ping') return reply({ result: {} });
+    // The hub tells this PC that a new signed release is out: check now (delay, quiet hours and canary rules still apply).
+    if (method === 'commander/update_available') {
+      const a = await import('./auto_update.mjs').catch(() => null);
+      return reply({ result: { ok: !!(a && a.kick()) } });
+    }
     if (method === 'tools/list') return reply({ result: { tools: TOOLS } });
     if (method === 'tools/call') {
       reloadPolicyIfChanged();

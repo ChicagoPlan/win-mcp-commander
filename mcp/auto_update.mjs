@@ -5,7 +5,8 @@
 //   "autoUpdate": true|false              default true
 //   "updateDelayMin": 0                   install a release only when it is at least this old (canary PC 0, others 60)
 //   "updateQuietHours": ["09:00-15:30"]   local-time windows (Mon-Fri) in which nothing is installed (e.g. trading PC)
-//   "updateCheckHours": 4                 how often to look
+//   "updateCheckHours": 12                backup check interval (normally the hub tells the PC when a release is out)
+//   "alsoUpdateHomes": ["C:\\AI\\..."]   other install folders on this PC to update in the same pass (dt001: remote + local)
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -40,34 +41,54 @@ export function decide(m, cfg, cur, now = Date.now()) {
 
 const DEFAULT_BASE = 'https://github.com/ChicagoPlan/win-mcp-commander/releases/latest/download';
 
+let current = null;
+// Called when the hub says a release is out (JSON-RPC notification "commander/update_available"): check right away.
+export function kick() { if (current) { current.tick().catch(() => {}); return true; } return false; }
+
 export function startAutoUpdate({ home, cfgPath, log = () => {} }) {
   if (!home || !fs.existsSync(path.join(home, 'updater.mjs'))) return null;
-  const readCfg = () => { try { return JSON.parse(fs.readFileSync(cfgPath, 'utf8')); } catch { return {}; } };
-  const tick = async () => {
-    const cfg = readCfg();
-    if (cfg.autoUpdate === false) return;
-    const lockDir = path.join(home, 'data'); const lock = path.join(lockDir, 'auto_update.lock');
-    try { fs.mkdirSync(lockDir, { recursive: true }); const st = fs.statSync(lock); if (Date.now() - st.mtimeMs < 30 * 60000) return; fs.rmSync(lock, { force: true }); } catch { /* no lock */ }
-    let fd; try { fd = fs.openSync(lock, 'wx'); } catch { return; }
+  const readCfg = (p) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return {}; } };
+  let retry = null;
+  const later = (min) => { if (retry) clearTimeout(retry); retry = setTimeout(() => { retry = null; tick().catch(() => {}); }, Math.min(Math.max(min, 1), 24 * 60) * 60000); retry.unref(); };
+  const one = async (h, cfg) => {
+    if (cfg.autoUpdate === false || !fs.existsSync(path.join(h, 'updater.mjs'))) return null;
+    const lockDir = path.join(h, 'data'); const lock = path.join(lockDir, 'auto_update.lock');
+    try { fs.mkdirSync(lockDir, { recursive: true }); const st = fs.statSync(lock); if (Date.now() - st.mtimeMs < 30 * 60000) return null; fs.rmSync(lock, { force: true }); } catch { /* no lock */ }
+    let fd; try { fd = fs.openSync(lock, 'wx'); } catch { return null; }
     try {
       const base = String(cfg.updateBase || DEFAULT_BASE).replace(/\/+$/, '');
-      if (!/^https:\/\//i.test(base)) return;
-      let m; try { const r = await fetch(base + '/manifest.json', { signal: AbortSignal.timeout(30000), redirect: 'follow' }); if (!r.ok) return; m = await r.json(); } catch { return; }
-      const d = decide(m, cfg, currentCore(home));
-      if (!d.install) return;
-      log(`auto update: ${d.reason}`);
-      const node = process.execPath;
+      if (!/^https:\/\//i.test(base)) return null;
+      let m; try { const r = await fetch(base + '/manifest.json', { signal: AbortSignal.timeout(30000), redirect: 'follow' }); if (!r.ok) return null; m = await r.json(); } catch { return null; }
+      const d = decide(m, cfg, currentCore(h));
+      const wait = /waits (\d+) min/.exec(d.reason);
+      if (wait) return Number(wait[1]);
+      if (d.reason === 'quiet hours') return 30;
+      if (!d.install) return null;
+      log(`auto update (${h}): ${d.reason}`);
       await new Promise((resolve) => {
-        const c = spawn(node, [path.join(home, 'updater.mjs')], { cwd: home, env: { ...process.env, COMMANDER_HOME: home }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+        const c = spawn(process.execPath, [path.join(h, 'updater.mjs')], { cwd: h, env: { ...process.env, COMMANDER_HOME: h }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
         let out = ''; c.stdout.on('data', (b) => { out += b; }); c.stderr.on('data', (b) => { out += b; });
         const t = setTimeout(() => { try { c.kill(); } catch {} }, 5 * 60000);
-        c.on('close', (code) => { clearTimeout(t); log(`auto update: updater exit ${code}: ${out.trim().split('\n').pop()}`); resolve(); });
+        c.on('close', (code) => { clearTimeout(t); log(`auto update (${h}): updater exit ${code}: ${out.trim().split('\n').pop()}`); resolve(); });
         c.on('error', () => { clearTimeout(t); resolve(); });
       });
+      return null;
     } finally { try { fs.closeSync(fd); } catch {} fs.rmSync(lock, { force: true }); }
   };
-  const hours = Math.min(Math.max(Number(readCfg().updateCheckHours) || 4, 1), 24);
+  const tick = async () => {
+    const cfg = readCfg(cfgPath);
+    const homes = [home, ...(Array.isArray(cfg.alsoUpdateHomes) ? cfg.alsoUpdateHomes.map(String) : [])];
+    let soonest = null;
+    for (const h of [...new Set(homes)]) {
+      const hc = h === home ? cfg : readCfg(path.join(h, 'commander.config.json'));
+      const w = await one(h, hc).catch(() => null);
+      if (w !== null && (soonest === null || w < soonest)) soonest = w;
+    }
+    if (soonest !== null) later(soonest + 1); // a release that must wait (delay / quiet hours): come back when it may install
+  };
+  const hours = Math.min(Math.max(Number(readCfg(cfgPath).updateCheckHours) || 12, 1), 48);
   const first = setTimeout(() => { tick().catch(() => {}); }, (60 + Math.floor(Math.random() * 120)) * 1000); first.unref();
   const every = setInterval(() => { tick().catch(() => {}); }, hours * 3600000); every.unref();
-  return { tick };
+  current = { tick };
+  return current;
 }

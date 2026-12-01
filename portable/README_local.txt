@@ -75,3 +75,8 @@ The relay reads its hub address from hub\hub.url (no address is built into the c
 
 v0.9.10 (core 0.8.5): tray restart fixed. After an update the core restarts the tray icon whenever the running icon is
 older than tray.ps1 / i18n.ps1 (the earlier restart command could be broken by quoting; now sent as -EncodedCommand).
+
+v0.9.11 (core 0.8.6): release notice. When a new release is published, the gateway hub tells every connected PC within
+about 5 minutes (JSON-RPC notification "commander/update_available"), and the core checks at once. A release that must
+wait (updateDelayMin, updateQuietHours) is retried exactly when it may install. The periodic check is now only a backup
+(every 12 hours). "alsoUpdateHomes" lets one core update other install folders on the same PC.

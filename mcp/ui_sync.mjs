@@ -45,16 +45,28 @@ export function syncUi({ here, home, restart = true, log = () => {} }) {
       }
     } finally { try { fs.closeSync(fd); } catch {} fs.rmSync(lock, { force: true }); }
     if (changed.length) log(`UI files updated to ${ui.version || '?'}: ${changed.join(', ')}`);
-    if (restart && process.platform === 'win32' && changed.some((n) => n === 'tray.ps1' || n === 'i18n.ps1')) restartTray(home);
+    if (restart && process.platform === 'win32' && fs.existsSync(path.join(home, 'tray.ps1'))) restartTray(home); // restarts only a tray older than its files
   } catch (e) { log('UI update skipped: ' + e.message); }
   return changed;
 }
 
-// Restart the tray icon of this install folder, only if it is running now (respects "autostart off").
-function restartTray(home) {
-  const tray = path.join(home, 'tray.ps1').replace(/'/g, "''");
-  const vbs = path.join(home, 'tray_start.vbs').replace(/'/g, "''");
-  const ps = `$p = Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -like '*${tray}*' }; ` +
-    `if ($p) { $p | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep -Seconds 2; if (Test-Path -LiteralPath '${vbs}') { Start-Process wscript.exe -ArgumentList ('"' + '${vbs}' + '"') } }`;
-  try { const c = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-Command', ps], { detached: true, stdio: 'ignore', windowsHide: true }); c.unref(); } catch { /* ignore */ }
+// Restart the tray icon of this install folder when the running one is older than its files (tray.ps1 / i18n.ps1).
+// Also catches a tray left stale by an earlier update. Leaves it alone when the tray is not running (autostart off).
+// The script goes in as -EncodedCommand so no quoting can break it.
+export function trayRestartScript(home) {
+  const q = (v) => "'" + String(v).replace(/'/g, "''") + "'";
+  const tray = path.join(home, 'tray.ps1'); const i18n = path.join(home, 'i18n.ps1'); const vbs = path.join(home, 'tray_start.vbs');
+  return [
+    `$tray = ${q(tray)}; $i18n = ${q(i18n)}; $vbs = ${q(vbs)}`,
+    "$t = @((Get-Item -LiteralPath $tray).LastWriteTime) + @(if (Test-Path -LiteralPath $i18n) { (Get-Item -LiteralPath $i18n).LastWriteTime }) | Sort-Object | Select-Object -Last 1",
+    "$p = @(Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.CommandLine -and $_.CommandLine.ToLower().Contains($tray.ToLower()) })",
+    "if ($p.Count -gt 0 -and @($p | Where-Object { $_.CreationDate -lt $t }).Count -gt 0) { $p | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep -Seconds 2; if (Test-Path -LiteralPath $vbs) { Start-Process wscript.exe -ArgumentList ('\"' + $vbs + '\"') } }",
+  ].join('\n');
+}
+export function restartTray(home) {
+  try {
+    const enc = Buffer.from(trayRestartScript(home), 'utf16le').toString('base64');
+    const c = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-EncodedCommand', enc], { detached: true, stdio: 'ignore', windowsHide: true });
+    c.unref();
+  } catch { /* ignore */ }
 }

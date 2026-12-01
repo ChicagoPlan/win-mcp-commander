@@ -72,3 +72,6 @@ v0.9.9 (core 0.8.4): hub-connected PCs. hub\hubrun.mjs now follows core updates:
 the hub's HTTP core restarts on it, so phone/hub requests use the same core as the Claude app. hub\hubrun.mjs and
 hub\relay.mjs travel in the signed core release too (applied where a hub folder exists, active after the next hub restart).
 The relay reads its hub address from hub\hub.url (no address is built into the code).
+
+v0.9.10 (core 0.8.5): tray restart fixed. After an update the core restarts the tray icon whenever the running icon is
+older than tray.ps1 / i18n.ps1 (the earlier restart command could be broken by quoting; now sent as -EncodedCommand).

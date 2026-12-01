@@ -9,7 +9,7 @@ $script:S = @{
     cant_locked = 'Default-protected folders cannot be unchecked.'
     cant_parent = 'A parent folder is blocked, so this folder cannot be unblocked alone. Uncheck the parent first.'
     saved = 'Saved ({0} blocked folders). Applied immediately.'; save_failed = 'Save failed: {0}'
-    menu_deny = 'Blocked folders...'; menu_update = 'Check for updates'; menu_log = 'Open log folder'; menu_lang = 'Language'; menu_exit = 'Quit tray icon'
+    menu_deny = 'Blocked folders...'; menu_log = 'Open log folder'; menu_lang = 'Language'; menu_exit = 'Quit tray icon'
     menu_remote = 'Remote desktop'; remote_none = '(no devices)'; remote_err = 'List file error'
     no_node = 'node.exe not found.'; upd_title = 'Win_MCP_Commander update'; upd_fail = 'Check failed: {0}'
   }
@@ -21,7 +21,7 @@ $script:S = @{
     cant_locked = '기본 보호 폴더는 해제할 수 없습니다.'
     cant_parent = '상위 폴더가 금지라서 이 폴더만 풀 수 없습니다. 상위 폴더를 먼저 해제하세요.'
     saved = '저장했습니다 (금지 폴더 {0}개). 바로 적용됩니다.'; save_failed = '저장 실패: {0}'
-    menu_deny = '금지 폴더 설정...'; menu_update = '업데이트 확인'; menu_log = '로그 폴더 열기'; menu_lang = '언어 / Language'; menu_exit = '트레이 종료'
+    menu_deny = '금지 폴더 설정...'; menu_log = '로그 폴더 열기'; menu_lang = '언어 / Language'; menu_exit = '트레이 종료'
     menu_remote = '원격접속'; remote_none = '(기기 없음)'; remote_err = '목록 파일 오류'
     no_node = 'node.exe 를 찾을 수 없습니다.'; upd_title = 'Win_MCP_Commander 업데이트'; upd_fail = '확인 실패: {0}'
   }

@@ -80,3 +80,7 @@ v0.9.11 (core 0.8.6): release notice. When a new release is published, the gatew
 about 5 minutes (JSON-RPC notification "commander/update_available"), and the core checks at once. A release that must
 wait (updateDelayMin, updateQuietHours) is retried exactly when it may install. The periodic check is now only a backup
 (every 12 hours). "alsoUpdateHomes" lets one core update other install folders on the same PC.
+
+v0.9.12 (core 0.8.7): hub connection repair. The relay (1.1.0) keeps retrying after a failed or stalled connection attempt
+(before, one failed attempt stopped all retries and the PC stayed offline at the hub until the hub runner was restarted).
+Only one hub runner per PC; the hub runner restarts itself when its program files are updated.

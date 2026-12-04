@@ -26,6 +26,25 @@ export function pickCore(localHome) {
   return builtin;
 }
 
+// One hub runner per PC. Two runners make two relays that keep replacing each other at the gateway (seen 2026-12-01).
+// The lock is a small file with this runner's pid, refreshed every 30 s. A newer start finds a fresh lock whose pid is alive and leaves.
+export const LOCK_FRESH_MS = 90000;
+export function takeLock(here, { pid = process.pid, now = Date.now(), alive = (p) => { try { process.kill(p, 0); return true; } catch (e) { return e.code === 'EPERM'; } } } = {}) {
+  const f = path.join(here, 'logs', 'hubrun.lock');
+  try {
+    const cur = JSON.parse(fs.readFileSync(f, 'utf8'));
+    if (cur && cur.pid !== pid && now - Number(cur.at) < LOCK_FRESH_MS && alive(Number(cur.pid))) return false;
+  } catch { /* no lock or unreadable: take it */ }
+  try { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, JSON.stringify({ pid, at: now })); } catch { /* best effort */ }
+  return true;
+}
+export function releaseLock(here) { try { fs.rmSync(path.join(here, 'logs', 'hubrun.lock'), { force: true }); } catch { /* ignore */ } }
+// Fingerprint of the runner's own program files. A core update may replace them (mcp/ui_sync.mjs); the running process still has the
+// old code in memory, so the runner starts a fresh copy of itself and leaves (see the main block below).
+export function ownFiles(here) {
+  return ['hubrun.mjs', 'relay.mjs'].map((n) => { try { const st = fs.statSync(path.join(here, n)); return `${n}:${st.size}:${Math.floor(st.mtimeMs)}`; } catch { return `${n}:-`; } }).join('|');
+}
+
 export function startHub({ here, localHome, nodeBin = process.execPath, log = console.log, relay = startRelay, coreFile = null, watchMs = 30000 }) {
   const read = (f) => { try { return fs.readFileSync(path.join(here, f), 'utf8').trim(); } catch { return ''; } };
   const key = read('commander.key');
@@ -73,7 +92,23 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
   fs.mkdirSync(path.join(here, 'logs'), { recursive: true });
   const logFile = path.join(here, 'logs', 'relay.log');
   const log = (m) => { try { if (fs.existsSync(logFile) && fs.statSync(logFile).size > 500_000) fs.renameSync(logFile, logFile + '.old'); fs.appendFileSync(logFile, `[${new Date().toISOString().replace('T', ' ').slice(0, 19)}] ${m}\n`); } catch { /* ignore */ } };
+  if (!takeLock(here)) { log('hub: another hub runner is already running on this PC, leaving'); process.exit(0); }
+  const beat = setInterval(() => { takeLock(here); }, 30000);
   const h = startHub({ here, localHome, log });
   if (!h) setInterval(() => {}, 1 << 30); // stay quiet instead of being restarted in a loop
   process.on('exit', () => { try { h && h.stop(); } catch { /* ignore */ } });
+  // Follow updates of this runner's own files: stop the core and the relay, release the lock, start a fresh runner, leave.
+  const mine = ownFiles(here); let seen = mine; let stable = 0;
+  if (h) setInterval(() => {
+    const now = ownFiles(here);
+    if (now === mine || now.includes(':-')) { seen = now; stable = 0; return; }
+    if (now !== seen) { seen = now; stable = 0; return; }       // still being written: wait until two checks agree
+    if (++stable < 2) return;
+    log('hub: program files updated, restarting the hub runner');
+    clearInterval(beat); try { h.stop(); } catch { /* ignore */ } releaseLock(here);
+    setTimeout(() => {
+      try { spawn(process.execPath, [fileURLToPath(import.meta.url)], { cwd: here, env: process.env, detached: true, stdio: 'ignore', windowsHide: true }).unref(); } catch (e) { log('hub: restart failed ' + e.message); }
+      process.exit(0);
+    }, 1500);
+  }, 30000);
 }

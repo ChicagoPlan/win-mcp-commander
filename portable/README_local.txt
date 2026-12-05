@@ -1,7 +1,7 @@
 Win_MCP_Commander - local edition (Claude Desktop only)
 
 What it does
-  Lets Claude Desktop run .bat/.ps1 files, list and read files, move files to a recoverable trash, and take screenshots on this PC.
+  Lets Claude Desktop run .bat/.ps1 files, list and read files, delete files to the Windows Recycle Bin, and take screenshots on this PC.
   Nothing is sent to any server. There is no login, no key and no tunnel. It works with the Claude Desktop app only
   (not with Claude on the web or phone).
 
@@ -25,7 +25,7 @@ Important limits
   - A script that Claude runs with commander_run can do whatever your Windows account can do. The folder rules limit the file tools
     and where scripts may start from; they are not a sandbox. Read what Claude plans to run.
   - Deleting, moving, renaming and killing programs need your explicit confirmation in the chat.
-  - Deleted files go to a trash folder inside the data folder and can be restored.
+  - Deleted files go to the Windows Recycle Bin (Google Drive volume: Drive's trash) and are restored from there.
 
 
 v0.6.0 additions
@@ -45,7 +45,7 @@ v0.6.2: UI language. Default English; Korean supported. Tray icon > Language (En
 
 Simple policy (v0.8.0)
 Everything outside the blocked folders (tray icon -> "Blocked folders...") can be read, written, copied and created without asking.
-Only deleting (move to the Commander trash, restorable), moving, renaming and force-stopping jobs need the owner's confirmation in chat.
+Only deleting (to the Windows Recycle Bin), moving, renaming and force-stopping jobs need the owner's confirmation in chat.
 Files named __KEY__* are never readable or writable by Claude. Every change is logged to data\approvals-log.jsonl.
 Tools: commander_write, commander_read, commander_copy, commander_mkdir (plus the earlier ones).
 

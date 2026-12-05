@@ -19,18 +19,13 @@ const version = opt('--version') || fs.readFileSync(path.join(root, 'mcp', 'CORE
 if (!/^\d+\.\d+\.\d+$/.test(version)) { console.error(`invalid version: ${version}`); process.exit(1); }
 if (fs.existsSync(out) && fs.readdirSync(out).length) { console.error(`REFUSED: ${out} is not empty.`); process.exit(1); }
 
-// UI files (tray, language strings, blocked-folders window) travel inside the signed core release; see mcp/ui_sync.mjs.
-// PowerShell files get a UTF-8 BOM and CRLF like build_local.sh, so Windows PowerShell 5.1 reads Korean text correctly.
-function uiBundle() {
-  const P = path.join(root, 'portable');
-  const uiVersion = (opt('--ui-version') || fs.readFileSync(path.join(P, 'UI_VERSION'), 'utf8')).trim();
-  const ps = (n) => Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(fs.readFileSync(path.join(P, n), 'utf8').replace(/^\uFEFF/, '').replace(/\r?\n/g, '\r\n'), 'utf8')]);
-  const files = { 'tray.ps1': ps('tray.ps1'), 'i18n.ps1': ps('i18n.ps1'), 'protect_folders.ps1': ps('protect_folders.ps1'), 'UI_VERSION.txt': Buffer.from(uiVersion + '\r\n'), 'hub/hubrun.mjs': fs.readFileSync(path.join(P, 'hubrun.mjs')), 'hub/relay.mjs': fs.readFileSync(path.join(P, 'relay.mjs')) };
-  return Buffer.from(JSON.stringify({ version: uiVersion, files: Object.fromEntries(Object.entries(files).map(([k, v]) => [k, v.toString('base64')])) }) + '\n');
-}
+// UI files (tray, language strings, blocked-folders window, hub programs) travel inside the signed core release; see mcp/ui_sync.mjs.
+import { uiBundle as makeUi } from './make_ui_json.mjs';
+const uiBundle = () => makeUi(opt('--ui-version'));
 const files = {
   'mcp/core.mjs': fs.readFileSync(path.join(src, 'core.mjs')),
   'mcp/notify.mjs': fs.readFileSync(path.join(src, 'notify.mjs')),
+  'mcp/recycle.mjs': fs.readFileSync(path.join(src, 'recycle.mjs')),
   'mcp/http.mjs': fs.readFileSync(path.join(src, 'http.mjs')),
   'mcp/server.mjs': fs.readFileSync(path.join(src, 'server.mjs')),
   'mcp/package.json': Buffer.from('{"type":"module"}\n'),

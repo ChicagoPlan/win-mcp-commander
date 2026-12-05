@@ -1,12 +1,13 @@
 // Win_MCP_Commander core logic - no third-party packages (Node built-ins only).
 // - Every request is an independent job. Jobs with the same lock name run in order; the rest run concurrently.
 // - Every call carries a session name; a session can only see and kill its own jobs.
-// - Delete moves to the commander's own trash (restorable); high-risk actions need confirmed=true.
+// - Delete goes to the Windows Recycle Bin (Google Drive volumes: Drive's own trash); high-risk actions need confirmed=true.
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { createNotifier } from './notify.mjs';
+import { winRecycle, winIsCloudDrive } from './recycle.mjs';
 
 const isWin = process.platform === 'win32';
 const norm = (p) => (isWin ? p.toLowerCase() : p);
@@ -53,7 +54,10 @@ export const winPlatform = {
     const out = ps(`Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $b=[System.Windows.Forms.SystemInformation]::VirtualScreen; $bmp=New-Object System.Drawing.Bitmap $b.Width,$b.Height; $g=[System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Left,$b.Top,0,0,$bmp.Size); $g.Dispose(); $bmp.Save('${p}',[System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose(); 'ok'`, 30000);
     return out.includes('ok') && fs.existsSync(outPath);
   },
+  recycle: (paths, workDir) => winRecycle(paths, workDir),
+  isCloudDrive: (full) => winIsCloudDrive(full),
 };
+
 
 export const posixPlatform = {
   name: 'posix',
@@ -82,6 +86,8 @@ export const posixPlatform = {
     return killed;
   },
   screenshot() { return false; },
+  recycle: async (paths) => paths.map((p) => ({ path: p, ok: false, via: '', error: 'Recycle Bin is only available on Windows' })),
+  isCloudDrive: async () => false,
 };
 
 function splitArgs(s) {
@@ -138,7 +144,7 @@ export function defaultDenyRoots(env = process.env, platform = process.platform)
 }
 // Any path containing one of these segment names is protected (case-insensitive on every platform).
 // (the Korean trash folder name is kept for installs that already have one)
-const PROTECTED_NAMES = new Set(['$recycle.bin', 'system volume information', '_win_mcp_commander_trash', '_win_mcp_commander_휴지통', 'commander.key', 'tunnel.token', 'hiberfil.sys', 'pagefile.sys', 'swapfile.sys', '.git-credentials', '.netrc']);
+const PROTECTED_NAMES = new Set(['$recycle.bin', 'system volume information', '_win_mcp_commander_trash', '_win_mcp_commander_휴지통', 'commander.key', 'hub.key', 'tunnel.token', 'hiberfil.sys', 'pagefile.sys', 'swapfile.sys', '.git-credentials', '.netrc']);
 // Windows user registry hive and its logs; "__key__" is the owner's naming rule for secret files (keys, tokens, passwords)
 const PROTECTED_PREFIXES = ['ntuser.dat', '__key__'];
 // File types that can run code. Writing them is allowed (everything outside the blocked folders is), but it is always logged.
@@ -175,7 +181,6 @@ export function createCore(cfg) {
   const minSpanSec = cfg.minSpanSec === undefined ? 20 : cfg.minSpanSec;
   const blockedCheckMs = cfg.blockedCheckMs || 60000;
   fs.mkdirSync(path.join(dataDir, 'results'), { recursive: true });
-  const manifestPath = path.join(dataDir, 'trash-manifest.jsonl');
   const jobs = new Map();
   const locks = new Map();
 
@@ -219,12 +224,11 @@ export function createCore(cfg) {
     if (allowRoots.some((r) => norm(full) === norm(r))) return false;
     return !containsDeny(full) && !containsDeny(canon(p));
   };
-  const trashRootFor = (full) => {
-    if (cfg.trashRoot) return cfg.trashRoot(full);
-    const root = path.parse(full).root;
-    if (norm(root) === norm(path.parse(dataDir).root)) return path.join(dataDir, 'trash');
-    return path.join(root, '_Win_MCP_Commander_trash');
-  };
+  // Delete target: the Windows Recycle Bin (tests inject cfg.recycle). Calls are serialized: the bin item-count check must not overlap.
+  const recycleImpl = cfg.recycle || ((paths) => platform.recycle(paths, path.join(dataDir, 'results')));
+  const isCloud = cfg.isCloudDrive || ((full) => platform.isCloudDrive(full));
+  let recycleChain = Promise.resolve();
+  const recycle = (paths) => { const run = recycleChain.then(() => recycleImpl(paths)); recycleChain = run.catch(() => {}); return run; };
 
   // ---------------- simple policy (v0.8.0)
   // Everything outside the blocked folders is allowed. Only these four actions need the owner's chat confirmation
@@ -508,21 +512,8 @@ export function createCore(cfg) {
     return { ok: true, path: out };
   }
 
-  // ---------------- trash / move / rename / restore
-  const addManifest = (o) => fs.appendFileSync(manifestPath, JSON.stringify(o) + '\n');
-  const readManifest = () => {
-    const m = new Map();
-    if (!fs.existsSync(manifestPath)) return m;
-    for (const ln of fs.readFileSync(manifestPath, 'utf8').split('\n')) {
-      if (!ln.trim()) continue;
-      let o; try { o = JSON.parse(ln); } catch { continue; }
-      if (o.restored) m.delete(o.entry); else if (o.entry) m.set(o.entry, o);
-    }
-    return m;
-  };
-  let seq = 0;
-
-  function trash(session, a) {
+  // ---------------- delete (to the Windows Recycle Bin) / move / rename
+  async function trash(session, a) {
     if (!session) return rej('session (the calling session name) is required');
     const paths = Array.isArray(a.paths) ? a.paths : (a.path ? [a.path] : []);
     if (!paths.length) return rej('path or paths is required');
@@ -530,25 +521,15 @@ export function createCore(cfg) {
       if (!strictUnder(p)) return rej(why(p) || 'path not allowed (or it is the allowed folder itself): ' + p);
       if (!fs.existsSync(p)) return rej('path does not exist: ' + p);
     }
-    const az = authorize(session, 'trash', paths.map((p) => path.resolve(p)), a);
+    const fulls = paths.map((p) => path.resolve(p));
+    const az = authorize(session, 'trash', fulls, a);
     if (az.err) return az.err;
-    const stamp = fmt(new Date()).replace(/[-: ]/g, '').replace(/^(\d{8})(\d{6})$/, '$1_$2');
-    const base = 'T' + Date.now().toString(36) + (seq++);
-    const items = [];
-    paths.forEach((p, i) => {
-      const full = path.resolve(p);
-      const entry = `${base}-${i + 1}`;
-      const dir = path.join(trashRootFor(full), `${stamp}_${entry}`);
-      const dest = path.join(dir, path.basename(full));
-      try {
-        fs.mkdirSync(dir, { recursive: true });
-        fs.renameSync(full, dest);
-        addManifest({ entry, time: fmt(new Date()), session, original: full, trashed: dest, is_dir: fs.statSync(dest).isDirectory(), note: a.confirm_note || '' });
-        items.push({ entry, original: full, trashed: dest, ok: true });
-      } catch (e) { items.push({ entry, original: full, ok: false, error: e.message }); }
-    });
+    let res;
+    try { res = await recycle(fulls); } catch (e) { res = fulls.map((p) => ({ path: p, ok: false, error: e.message })); }
+    const items = fulls.map((full, i) => { const r = res[i] || {}; return { original: full, ok: !!r.ok, via: r.via || '', ...(r.ok ? {} : { error: r.error || 'failed' }) }; });
+    for (const it of items) audit({ session, action: 'recycle', path: it.original, ok: it.ok, via: it.via, error: it.error, note: a.confirm_note || '' });
     const failed = items.filter((x) => !x.ok).length;
-    return { ok: failed === 0, status: failed ? 'error' : 'done', items };
+    return { ok: failed === 0, status: failed ? 'error' : 'done', items, restore: 'Restore from the Windows Recycle Bin (Google Drive: Drive trash).' };
   }
 
   function move(session, a) {
@@ -581,44 +562,17 @@ export function createCore(cfg) {
     return { ok: true, status: 'done', from_path: s, to_path: d };
   }
 
-  function restore(session, a) {
-    if (!session) return rej('session (the calling session name) is required');
-    const m = readManifest(); const o = m.get(String(a.entry));
-    if (!o) return rej('not in the restore list (already restored or wrong id): ' + a.entry);
-    if (!strictUnder(o.original)) return rej(why(o.original) || 'original path not allowed: ' + o.original);
-    if (!fs.existsSync(o.trashed)) return rej('file is missing from the trash: ' + o.trashed);
-    if (fs.existsSync(o.original)) return rej('original path already exists (not overwritten): ' + o.original);
-    try { fs.mkdirSync(path.dirname(o.original), { recursive: true }); fs.renameSync(o.trashed, o.original); } catch (e) { return { ok: false, status: 'error', error: e.message }; }
-    addManifest({ entry: o.entry, restored: fmt(new Date()), session });
-    return { ok: true, status: 'done', original: o.original };
-  }
-
-  function trashList() {
-    const list = [...readManifest().values()].sort((x, y) => String(y.time).localeCompare(String(x.time))).slice(0, 300);
-    return { ok: true, total: list.length, entries: list };
-  }
-
   // ---------------- file tools (v0.5.0): write / read / copy / mkdir. Messages are English (development rule 005).
   const MAX_WRITE = cfg.maxWriteBytes || 5 * 1024 * 1024;
   const WALK_LIMIT = 20000;
   const isExec = (p) => EXEC_EXT.has(path.extname(p).toLowerCase());
-  function trashOne(session, full, note) {
-    const stamp = fmt(new Date()).replace(/[-: ]/g, '').replace(/^(\d{8})(\d{6})$/, '$1_$2');
-    const entry = 'T' + Date.now().toString(36) + (seq++) + '-1';
-    const dir = path.join(trashRootFor(full), `${stamp}_${entry}`);
-    const dest = path.join(dir, path.basename(full));
-    fs.mkdirSync(dir, { recursive: true });
-    fs.renameSync(full, dest);
-    addManifest({ entry, time: fmt(new Date()), session, original: full, trashed: dest, is_dir: false, note: note || '' });
-    return { entry, trashed: dest };
-  }
   const checkSegments = (full) => {
     const rest = full.slice(path.parse(full).root.length).split(/[\\/]/).filter(Boolean);
     for (const seg of rest) { const bn = badName(seg); if (bn) return bn; }
     return null;
   };
 
-  function write(session, a) {
+  async function write(session, a) {
     if (!session) return rej('session is required');
     const p = a.path;
     if (!underRoot(p) || !strictUnder(p)) return rej(why(p) || 'Path not allowed: ' + p);
@@ -640,7 +594,7 @@ export function createCore(cfg) {
     if (buf.length > MAX_WRITE) return rej(`Content too large (${buf.length} bytes, limit ${MAX_WRITE})`);
     let exists = false;
     try { const st = fs.lstatSync(full); exists = true; if (st.isDirectory()) return rej('Path is a directory: ' + full); } catch { /* new file */ }
-    if (mode === 'create' && exists) return rej('File already exists (not overwritten). Use mode "overwrite" (old file goes to the trash) or "append": ' + full);
+    if (mode === 'create' && exists) return rej('File already exists (not overwritten). Use mode "overwrite" (old file goes to the Windows Recycle Bin; on Google Drive, Drive keeps the old version) or "append": ' + full);
     if (mode !== 'create' && !exists) { /* nothing to overwrite or append to: behaves like create */ }
     const parent = path.dirname(full);
     if (!fs.existsSync(parent)) { if (a.make_parents !== true) return rej('Parent folder does not exist (set make_parents=true): ' + parent); }
@@ -648,17 +602,28 @@ export function createCore(cfg) {
     const az = authorize(session, action, [full], a);
     if (az.err) return az.err;
     let trashed = null;
+    if (exists && mode !== 'append') {
+      // keep the old file: Google Drive keeps versions itself; everywhere else it goes to the Windows Recycle Bin first.
+      // If that is not possible the overwrite is refused (the old content is never lost).
+      let cloud = false; try { cloud = await isCloud(full); } catch { cloud = false; }
+      if (cloud) trashed = { via: 'google-drive-version-history' };
+      else {
+        let r; try { [r] = await recycle([full]); } catch (e) { r = { ok: false, error: e.message }; }
+        audit({ session, action: 'recycle', path: full, ok: !!(r && r.ok), via: r && r.via, error: r && r.error, note: 'replaced by commander_write' });
+        if (!r || !r.ok) return rej('Overwrite refused: the old file could not be moved to the Recycle Bin (' + ((r && r.error) || 'unknown') + '). Nothing was changed.');
+        trashed = { via: r.via };
+      }
+    }
     try {
       fs.mkdirSync(parent, { recursive: true });
       if (exists && mode === 'append') fs.appendFileSync(full, buf);
       else {
-        if (exists) trashed = trashOne(session, full, 'replaced by commander_write');
         const tmp = full + '.tmp-' + crypto.randomBytes(3).toString('hex');
         fs.writeFileSync(tmp, buf, { flag: 'wx' });
         try { fs.renameSync(tmp, full); } catch (e) { try { fs.unlinkSync(tmp); } catch { /* ignore */ } throw e; }
       }
-    } catch (e) { return { ok: false, status: 'error', error: e.message, old_file_in_trash: trashed }; }
-    return { ok: true, status: 'done', path: full, bytes: buf.length, action, mode: exists && mode === 'append' ? 'append' : (exists ? 'overwrite' : 'create'), old_file_in_trash: trashed };
+    } catch (e) { return { ok: false, status: 'error', error: e.message, old_file: trashed }; }
+    return { ok: true, status: 'done', path: full, bytes: buf.length, action, mode: exists && mode === 'append' ? 'append' : (exists ? 'overwrite' : 'create'), old_file: trashed };
   }
 
   function read(session, a) {
@@ -770,5 +735,5 @@ export function createCore(cfg) {
     return notifier.send(text, { title: a.title });
   }
 
-  return { run, notify, waitResult, status, jobList, kill, screenshot, trash, move, rename, restore, trashList, list, tail, write, read, copy, mkdir, _underRoot: underRoot, _strictUnder: strictUnder, _isProtected: isProtected, reloadPolicy: applyPolicy };
+  return { run, notify, waitResult, status, jobList, kill, screenshot, trash, move, rename, list, tail, write, read, copy, mkdir, _underRoot: underRoot, _strictUnder: strictUnder, _isProtected: isProtected, reloadPolicy: applyPolicy };
 }

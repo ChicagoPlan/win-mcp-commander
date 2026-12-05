@@ -10,7 +10,9 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-export const RELAY_VERSION = '1.1.0';
+export const RELAY_VERSION = '1.2.0';
+// Version written in the relay.mjs file on disk (may be newer than the running one until the hub runner restarts).
+export function diskVersion(here) { try { const m = /RELAY_VERSION = '([^']+)'/.exec(fs.readFileSync(path.join(here, 'relay.mjs'), 'utf8')); return m ? m[1] : null; } catch { return null; } }
 export const PING_MS = 30000;
 export const DEAD_MS = 95000;    // no message from the hub for this long -> the connection is dead (e.g. after sleep), reconnect
 export const CONNECT_MS = 20000; // a connection attempt that has not opened by then is abandoned and retried
@@ -36,7 +38,7 @@ export async function handleRpc(m, { port, commanderKey, fetchImpl = fetch }) {
   }
 }
 
-export function startRelay({ here, log = console.log, WebSocketImpl = globalThis.WebSocket, pingMs = PING_MS, deadMs = DEAD_MS, connectMs = CONNECT_MS, firstDelayMs = 3000, maxDelayMs = 60000 }) {
+export function startRelay({ here, log = console.log, info = () => ({}), WebSocketImpl = globalThis.WebSocket, pingMs = PING_MS, deadMs = DEAD_MS, connectMs = CONNECT_MS, firstDelayMs = 3000, maxDelayMs = 60000 }) {
   const read = (f) => { try { return fs.readFileSync(path.join(here, f), 'utf8').trim(); } catch { return ''; } };
   const id = read('hub.device'); const key = read('hub.key'); const commanderKey = read('commander.key');
   if (!id || !key) { log('relay: hub.device / hub.key not found, relay is off'); return null; }
@@ -53,7 +55,7 @@ export function startRelay({ here, log = console.log, WebSocketImpl = globalThis
   let lastWrite = 0;
   const writeState = (connected, lastSeen, force) => { // for the outside watchdog (kkobung agent). No keys, no addresses.
     if (!force && Date.now() - lastWrite < 30000) return; lastWrite = Date.now();
-    try { fs.mkdirSync(path.dirname(stateFile), { recursive: true }); const tmp = stateFile + '.tmp'; fs.writeFileSync(tmp, JSON.stringify({ version: RELAY_VERSION, pid: process.pid, connected, lastSeen, at: Date.now() })); fs.renameSync(tmp, stateFile); } catch { /* best effort */ }
+    try { fs.mkdirSync(path.dirname(stateFile), { recursive: true }); const tmp = stateFile + '.tmp'; fs.writeFileSync(tmp, JSON.stringify({ version: RELAY_VERSION, diskVersion: diskVersion(here), ...info(), pid: process.pid, connected, lastSeen, at: Date.now() })); fs.renameSync(tmp, stateFile); } catch { /* best effort */ }
   };
   const connect = () => {
     if (stopped) return;
@@ -73,7 +75,7 @@ export function startRelay({ here, log = console.log, WebSocketImpl = globalThis
     mine.onopen = () => {
       opened = true; lastSeen = Date.now(); clearTimeout(openTimer);
       log(`relay: connected as ${id}`);
-      try { mine.send(JSON.stringify({ t: 'hello', version: RELAY_VERSION, host: process.env.COMPUTERNAME || '' })); } catch { return drop('send failed'); }
+      try { mine.send(JSON.stringify({ t: 'hello', version: RELAY_VERSION, diskVersion: diskVersion(here), ...info(), host: process.env.COMPUTERNAME || '' })); } catch { return drop('send failed'); }
       writeState(true, lastSeen, true);
       clearInterval(timer); timer = setInterval(() => {
         if (Date.now() - lastSeen > deadMs) return drop('no reply from hub');

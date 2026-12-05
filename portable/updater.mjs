@@ -19,7 +19,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-export const SHELL_VERSION = '0.4.1';
+export const SHELL_VERSION = '0.4.2';
 export const SHELL_API = 1;
 export const DEFAULT_UPDATE_BASE = 'https://github.com/ChicagoPlan/win-mcp-commander/releases/latest/download';
 export const LIMITS = { file: 2 * 1024 * 1024, total: 10 * 1024 * 1024, count: 50 };
@@ -50,6 +50,43 @@ export function saveState(home, st) {
   fs.writeFileSync(tmp, JSON.stringify(st, null, 2) + '\n');
   fs.renameSync(tmp, f);
 }
+// ---- deciding a core on probation (shared by the Claude-app launcher run_local.mjs and the hub runner hubrun.mjs) ----
+// Whoever decides first wins: commit and mark-bad act only while the version is still "pending", under a lock file,
+// so the two never undo each other. A decision already made by the other side is left alone (returns false).
+function lockState(home) {
+  const f = path.join(home, 'core', 'state.lock');
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  for (let i = 0; i < 100; i++) {
+    try { const fd = fs.openSync(f, 'wx'); fs.writeSync(fd, String(process.pid)); fs.closeSync(fd); return () => { try { fs.rmSync(f, { force: true }); } catch {} }; }
+    catch { try { if (Date.now() - fs.statSync(f).mtimeMs > 30000) { fs.rmSync(f, { force: true }); continue; } } catch {} Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50); }
+  }
+  throw new Error('core/state.lock is busy');
+}
+export function commitCore(home, v) {
+  const unlock = lockState(home);
+  try {
+    const st = loadState(home);
+    if (st.current === v && st.pending !== v) return false; // already committed (by the other side)
+    if (st.pending !== v) return false;                       // decided otherwise meanwhile
+    st.pending = null; if (st.current !== v) { st.previous = st.current; st.current = v; }
+    saveState(home, st); return true;
+  } finally { unlock(); }
+}
+export function markBadCore(home, v) {
+  const unlock = lockState(home);
+  try {
+    const st = loadState(home);
+    if (st.pending !== v) return false; // already committed or rejected: leave it
+    if (!st.bad.includes(v)) st.bad.push(v); st.pending = null;
+    saveState(home, st); return true;
+  } finally { unlock(); }
+}
+export function pruneCores(home) {
+  const st = loadState(home);
+  const keep = new Set([st.current, st.previous, st.pending].filter(Boolean));
+  try { for (const n of fs.readdirSync(path.join(home, 'core', 'versions'))) if (!keep.has(n)) fs.rmSync(path.join(home, 'core', 'versions', n), { recursive: true, force: true }); } catch {}
+}
+
 export function builtinCoreVersion(home) {
   try { const v = fs.readFileSync(path.join(home, 'app', 'CORE_VERSION'), 'utf8').trim(); return VER_RE.test(v) ? v : '0.0.0'; } catch { return '0.0.0'; }
 }

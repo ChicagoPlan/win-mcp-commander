@@ -34,7 +34,7 @@ let j = await r.json();
 ok('initialize 응답', r.status === 200 && j.result.serverInfo.name === 'Win_MCP_Commander');
 r = await call({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
 j = await r.json();
-ok('도구 17개', j.result.tools.length === 17);
+ok('도구 15개', j.result.tools.length === 15);
 r = await call({ jsonrpc: '2.0', method: 'notifications/initialized' });
 ok('알림은 202', r.status === 202);
 r = await call([{ jsonrpc: '2.0', id: 3, method: 'ping' }, { jsonrpc: '2.0', id: 4, method: 'tools/list' }]);

@@ -9,6 +9,9 @@ const root = path.join(tmp, '허용 폴더');           // 공백+한글 경로�
 const outside = path.join(tmp, 'outside');
 const data = path.join(tmp, 'data');
 const trashDir = path.join(tmp, 'trash');
+// fake Windows Recycle Bin for tests: moves the item into a folder and remembers it
+const binOf = (dir) => { const got = []; const fn = async (paths) => paths.map((p) => { const d = path.join(dir, String(got.length) + '_' + path.basename(p)); fs.mkdirSync(dir, { recursive: true }); fs.renameSync(p, d); got.push({ p, d }); return { path: p, ok: true, via: 'recycle-bin' }; }); fn.got = got; return fn; };
+const bin = binOf(trashDir);
 for (const d of [root, outside]) fs.mkdirSync(d, { recursive: true });
 const w = (p, s) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, s); return p; };
 const sh = {
@@ -18,7 +21,7 @@ const sh = {
   busy: w(path.join(root, 'busy.sh'), 'i=0\nwhile :; do i=$((i+1)); done\n'),
   evil: w(path.join(outside, 'evil.sh'), 'echo bad\n'),
 };
-const core = createCore({ allowRoots: [root], denyDefaults: false, dataDir: data, allowedExt: ['.sh'], sampleMs: 200, minSpanSec: 1, trashRoot: () => trashDir });
+const core = createCore({ allowRoots: [root], denyDefaults: false, dataDir: data, allowedExt: ['.sh'], sampleMs: 200, minSpanSec: 1, recycle: bin });
 
 let pass = 0; let fail = 0;
 const ok = (name, cond, extra = '') => { if (cond) { pass++; console.log('  ok  ' + name); } else { fail++; console.log('  FAIL ' + name + ' ' + extra); } };
@@ -98,20 +101,23 @@ const q2 = core.run(S, { script: sh.nap1, lock: 'x' });
 ok('대기 작업 취소', core.kill(S, q2.job_id, true).cancelled_queued === true && core.status(S, q2.job_id).state === 'killed');
 core.kill(S, q1.job_id, true);
 
-console.log('[7] 휴지통/이동/이름 변경/복원');
+console.log('[7] 삭제(윈도우 휴지통)/이동/이름 변경');
 const f1 = w(path.join(root, '임시', 'a.txt'), 'A');
 const f2 = w(path.join(root, '임시', 'b.txt'), 'B');
-ok('trash: 확인 없으면 거부', core.trash(S, { path: f1 }).ok === false && fs.existsSync(f1));
-ok('trash: 허용 폴더 밖 거부', core.trash(S, { path: path.join(outside, 'evil.sh'), confirmed: true }).ok === false);
-ok('trash: 허용 폴더 자체 거부', core.trash(S, { path: root, confirmed: true }).ok === false);
-const t = core.trash(S, { paths: [f1, f2], confirmed: true, confirm_note: '보스 확인: 임시 정리' });
-ok('trash 성공, 원본 사라지고 휴지통에 존재', t.ok && !fs.existsSync(f1) && t.items.every((i) => fs.existsSync(i.trashed)), JSON.stringify(t));
-ok('trash_list에 2건', core.trashList().total === 2);
-const rs = core.restore(S, { entry: t.items[0].entry });
-ok('restore 성공', rs.ok && fs.readFileSync(f1, 'utf8') === 'A');
-ok('restore 후 목록에서 빠짐', core.trashList().total === 1);
-w(f2, 'NEW');
-ok('restore: 원래 경로에 있으면 덮어쓰지 않음', core.restore(S, { entry: t.items[1].entry }).ok === false && fs.readFileSync(f2, 'utf8') === 'NEW');
+ok('trash: 확인 없으면 거부', (await core.trash(S, { path: f1 })).ok === false && fs.existsSync(f1));
+ok('trash: 허용 폴더 밖 거부', (await core.trash(S, { path: path.join(outside, 'evil.sh'), confirmed: true })).ok === false);
+ok('trash: 허용 폴더 자체 거부', (await core.trash(S, { path: root, confirmed: true })).ok === false);
+const t = await core.trash(S, { paths: [f1, f2], confirmed: true, confirm_note: '보스 확인: 임시 정리' });
+ok('trash 성공: 원본 사라지고 휴지통으로', t.ok && !fs.existsSync(f1) && !fs.existsSync(f2) && bin.got.length === 2 && t.items.every((i) => i.via === 'recycle-bin'), JSON.stringify(t));
+ok('자체 휴지통 도구(복원·목록)는 없음', core.restore === undefined && core.trashList === undefined);
+{ const failBin = async (paths) => paths.map((p, i) => (i === 0 ? { path: p, ok: false, error: 'Recycle Bin is nearly full' } : { path: p, ok: true, via: 'recycle-bin' }));
+  const cf = createCore({ allowRoots: [root], denyDefaults: false, dataDir: path.join(tmp, 'fdata'), recycle: failBin });
+  const a1 = w(path.join(root, '실패', 'x.txt'), 'x'); const a2 = w(path.join(root, '실패', 'y.txt'), 'y');
+  const r = await cf.trash(S, { paths: [a1, a2], confirmed: true });
+  ok('휴지통에 못 넣으면 실패로 보고(영구 삭제 없음)', r.ok === false && r.items[0].ok === false && /nearly full/.test(r.items[0].error) && r.items[1].ok === true);
+  const cp = createCore({ allowRoots: [root], denyDefaults: false, dataDir: path.join(tmp, 'pdata') });
+  ok('윈도우가 아니면 삭제 거부(파일 그대로)', (await cp.trash(S, { path: a1, confirmed: true })).ok === false && fs.existsSync(a1)); }
+w(f1, 'A'); w(f2, 'B');
 const mv = core.move(S, { src: f1, dst: path.join(root, '이동', 'a2.txt'), confirmed: true });
 ok('move 성공(새 폴더 자동 생성)', mv.ok && fs.existsSync(path.join(root, '이동', 'a2.txt')) && !fs.existsSync(f1));
 ok('move: 대상이 있으면 덮어쓰지 않음', core.move(S, { src: f2, dst: path.join(root, '이동', 'a2.txt'), confirmed: true }).ok === false);
@@ -135,7 +141,7 @@ ok('tail 허용 폴더 밖 거부', core.tail({ path: sh.evil }).ok === false);
 console.log('[10] 경로 정책: 모든 드라이브 허용 + 차단 목록 (차단이 우선)');
 const secret = path.join(tmp, 'secret'); const secretFile = w(path.join(secret, 'keys.txt'), 'top secret\n');
 const open2 = path.join(tmp, 'open'); const openFile = w(path.join(open2, 'a.txt'), 'hello\n');
-const pol = createCore({ allowRoots: ['*'], denyRoots: [secret], denyDefaults: false, dataDir: path.join(tmp, 'poldata'), allowedExt: ['.sh'], sampleMs: 200, minSpanSec: 1, trashRoot: () => path.join(tmp, 'poltrash') });
+const pol = createCore({ allowRoots: ['*'], denyRoots: [secret], denyDefaults: false, dataDir: path.join(tmp, 'poldata'), allowedExt: ['.sh'], sampleMs: 200, minSpanSec: 1, recycle: binOf(path.join(tmp, 'poltrash')) });
 ok('allowRoots ["*"]: 어느 폴더든 목록 허용', pol.list({ path: open2 }).ok === true && pol.list({ path: root }).ok === true);
 ok('차단 폴더: list 거부 + 이유 표시', (() => { const r = pol.list({ path: secret }); return r.ok === false && /Protected path/.test(r.error); })());
 ok('차단 폴더 안 파일: tail 거부', pol.tail({ path: secretFile }).ok === false);
@@ -146,7 +152,7 @@ ok('.. 로 차단 폴더 우회 거부', pol.list({ path: path.join(open2, '..',
 ok('차단 폴더는 이름 대소문자 달라도 거부', process.platform === 'win32' ? pol._isProtected(secret.toUpperCase()) : true);
 ok('차단 폴더를 포함한 상위 폴더는 삭제/이동 대상 아님', pol._strictUnder(tmp) === false && pol._underRoot(tmp) === true);
 ok('드라이브 루트는 삭제/이동 대상 아님', pol._strictUnder(path.parse(tmp).root) === false);
-ok('차단 폴더를 포함하지 않는 폴더는 삭제 허용(확인 필요)', pol._strictUnder(open2) === true && pol.trash(S, { path: open2, confirmed: false }).ok === false);
+ok('차단 폴더를 포함하지 않는 폴더는 삭제 허용(확인 필요)', pol._strictUnder(open2) === true && (await pol.trash(S, { path: open2, confirmed: false })).ok === false);
 let linked = false;
 try { fs.symlinkSync(secret, path.join(open2, 'link_to_secret'), 'junction'); linked = true; } catch { /* no permission */ }
 ok('링크로 차단 폴더 우회 거부', !linked || pol.list({ path: path.join(open2, 'link_to_secret') }).ok === false);
@@ -173,7 +179,7 @@ srv.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initiali
 rpc(2, 'tools/list', {});
 await until(() => replies.has(2));
 const names = replies.get(2).result.tools.map((x) => x.name);
-ok('도구 17개 노출', names.length === 17 && names.includes('commander_notify') && names.includes('commander_run') && names.includes('commander_write') && !names.includes('commander_approvals'), names.join());
+ok('도구 15개 노출(복원·휴지통 목록 없음)', names.length === 15 && !names.includes('commander_restore') && !names.includes('commander_trash_list') && names.includes('commander_notify') && names.includes('commander_run') && names.includes('commander_write') && !names.includes('commander_approvals'), names.join());
 ok('모든 도구에 session 필수', replies.get(2).result.tools.filter((x) => x.name !== 'commander_screenshot' || true).every((x) => x.inputSchema.required.includes('session')));
 rpc(3, 'tools/call', { name: 'commander_run', arguments: { session: S, script: sh.hello, args: 'mcp' } });
 await until(() => replies.has(3));
@@ -194,17 +200,24 @@ srv.stdin.end();
 console.log('[11] 파일 도구 (금지 폴더 밖은 전부 허용, 삭제·이동·이름변경·종료만 확인)');
 {
   const wr = path.join(tmp, 'work'); const ar = path.join(tmp, 'adata'); fs.mkdirSync(wr, { recursive: true });
-  const c = createCore({ allowRoots: ['*'], denyDefaults: false, dataDir: ar, trashRoot: () => path.join(tmp, 'atrash') });
+  const abin = binOf(path.join(tmp, 'atrash')); const c = createCore({ allowRoots: ['*'], denyDefaults: false, dataDir: ar, recycle: abin });
   const f1 = path.join(wr, 'a.txt');
-  ok('새 파일 쓰기는 확인 없이', c.write(S, { path: f1, content: 'hello\n' }).ok === true && fs.readFileSync(f1, 'utf8') === 'hello\n');
-  ok('create는 기존 파일을 덮어쓰지 않음', c.write(S, { path: f1, content: 'y' }).ok === false && fs.readFileSync(f1, 'utf8') === 'hello\n');
-  const ow = c.write(S, { path: f1, content: 'new', mode: 'overwrite' });
-  ok('overwrite: 확인 없이, 옛 파일은 휴지통으로(복원 가능)', ow.ok === true && fs.readFileSync(f1, 'utf8') === 'new' && ow.old_file_in_trash && fs.existsSync(ow.old_file_in_trash.trashed));
-  ok('append', c.write(S, { path: f1, content: '+', mode: 'append' }).ok === true && fs.readFileSync(f1, 'utf8') === 'new+');
+  ok('새 파일 쓰기는 확인 없이', (await c.write(S, { path: f1, content: 'hello\n' })).ok === true && fs.readFileSync(f1, 'utf8') === 'hello\n');
+  ok('create는 기존 파일을 덮어쓰지 않음', (await c.write(S, { path: f1, content: 'y' })).ok === false && fs.readFileSync(f1, 'utf8') === 'hello\n');
+  const ow = await c.write(S, { path: f1, content: 'new', mode: 'overwrite' });
+  ok('overwrite: 확인 없이, 옛 파일은 윈도우 휴지통으로', ow.ok === true && fs.readFileSync(f1, 'utf8') === 'new' && ow.old_file && ow.old_file.via === 'recycle-bin' && fs.readFileSync(abin.got[abin.got.length - 1].d, 'utf8') === 'hello\n');
+  { const cr = createCore({ allowRoots: ['*'], denyDefaults: false, dataDir: path.join(tmp, 'rdata'), recycle: async (ps) => ps.map((p) => ({ path: p, ok: false, error: 'file is in use' })) });
+    const r = await cr.write(S, { path: f1, content: 'LOST?', mode: 'overwrite' });
+    ok('옛 파일을 휴지통에 못 넣으면 덮어쓰기 거부(내용 그대로)', r.ok === false && /Overwrite refused/.test(r.error) && fs.readFileSync(f1, 'utf8') === 'new');
+    let called = 0; const cg = createCore({ allowRoots: ['*'], denyDefaults: false, dataDir: path.join(tmp, 'gdata'), isCloudDrive: async () => true, recycle: async (ps) => { called++; return ps.map((p) => ({ path: p, ok: false })); } });
+    const g = await cg.write(S, { path: f1, content: 'drive', mode: 'overwrite' });
+    ok('구글 드라이브에서는 버전 기록에 맡기고 바로 덮어씀', g.ok === true && called === 0 && g.old_file.via === 'google-drive-version-history' && fs.readFileSync(f1, 'utf8') === 'drive');
+    w(f1, 'new'); }
+  ok('append', (await c.write(S, { path: f1, content: '+', mode: 'append' })).ok === true && fs.readFileSync(f1, 'utf8') === 'new+');
   ok('read', c.read(S, { path: f1 }).text === 'new+' && c.read(S, { path: f1, offset: 1, length: 2 }).text === 'ew');
-  ok('utf8bom + crlf', (() => { const p = path.join(wr, 'k.bat'); const r = c.write(S, { path: p, content: '한글\nx', encoding: 'utf8bom', eol: 'crlf' }); const b = fs.readFileSync(p); return r.ok === true && r.action === 'write_exec' && b[0] === 0xef && b.toString('utf8').includes('\r\n'); })());
-  ok('예약 이름(CON) 거부', c.write(S, { path: path.join(wr, 'con.txt'), content: 'x' }).ok === false);
-  ok('__KEY__ 파일은 읽기/쓰기 모두 차단', c.write(S, { path: path.join(wr, '__KEY__a.txt'), content: 'x' }).ok === false && c.read(S, { path: w(path.join(wr, '__KEY__b.txt'), 's') }).ok === false);
+  ok('utf8bom + crlf', await (async () => { const p = path.join(wr, 'k.bat'); const r = await c.write(S, { path: p, content: '한글\nx', encoding: 'utf8bom', eol: 'crlf' }); const b = fs.readFileSync(p); return r.ok === true && r.action === 'write_exec' && b[0] === 0xef && b.toString('utf8').includes('\r\n'); })());
+  ok('예약 이름(CON) 거부', (await c.write(S, { path: path.join(wr, 'con.txt'), content: 'x' })).ok === false);
+  ok('__KEY__ 파일은 읽기/쓰기 모두 차단', (await c.write(S, { path: path.join(wr, '__KEY__a.txt'), content: 'x' })).ok === false && c.read(S, { path: w(path.join(wr, '__KEY__b.txt'), 's') }).ok === false);
   ok('mkdir 확인 없이 + 이미 있으면 그대로 성공', c.mkdir(S, { path: path.join(wr, 'sub', 'deep') }).created === true && c.mkdir(S, { path: path.join(wr, 'sub', 'deep') }).created === false);
   const cpSrc = w(path.join(wr, 'src', 'f.txt'), '0123456789ABCDEF');
   ok('copy 확인 없이', c.copy(S, { src: cpSrc, dst: path.join(wr, 'dst', 'f.txt') }).ok === true && fs.readFileSync(path.join(wr, 'dst', 'f.txt'), 'utf8') === '0123456789ABCDEF');
@@ -213,16 +226,17 @@ console.log('[11] 파일 도구 (금지 폴더 밖은 전부 허용, 삭제·이
   const cd = c.copy(S, { src: path.join(wr, 'dirsrc'), dst: path.join(wr, 'dircopy') });
   ok('폴더 복사: 보호 항목은 복사되지 않음', cd.ok === true && fs.existsSync(path.join(wr, 'dircopy', 'sub', 'ok.txt')) && !fs.existsSync(path.join(wr, 'dircopy', 'commander.key')) && !fs.existsSync(path.join(wr, 'dircopy', '__KEY__x.txt')));
   ok('폴더를 자기 안으로 복사 거부', c.copy(S, { src: path.join(wr, 'dirsrc'), dst: path.join(wr, 'dirsrc', 'in') }).ok === false);
-  ok('삭제(휴지통)는 확인 필요', c.trash(S, { path: f1 }).status === 'needs_approval' && fs.existsSync(f1));
-  ok('삭제는 confirmed=true면 휴지통으로', c.trash(S, { path: f1, confirmed: true }).ok === true && !fs.existsSync(f1));
+  ok('삭제(휴지통)는 확인 필요', (await c.trash(S, { path: f1 })).status === 'needs_approval' && fs.existsSync(f1));
+  ok('삭제는 confirmed=true면 윈도우 휴지통으로', (await c.trash(S, { path: f1, confirmed: true })).ok === true && !fs.existsSync(f1));
+  ok('hub.key 이름은 보호', c.read(S, { path: w(path.join(wr, 'hub.key'), 'k') }).ok === false);
   const f2 = w(path.join(wr, 'm.txt'), 'm');
   ok('이동·이름변경은 확인 필요', c.rename(S, { path: f2, new_name: 'b.txt' }).status === 'needs_approval' && c.move(S, { src: f2, dst: path.join(wr, 'm2.txt') }).status === 'needs_approval');
   ok('rename: 예약 이름 거부', c.rename(S, { path: f2, new_name: 'NUL', confirmed: true }).ok === false);
-  ok('데이터 폴더(금지 영역)에는 쓰기 불가', c.write(S, { path: path.join(ar, 'x.txt'), content: 'x' }).ok === false);
+  ok('데이터 폴더(금지 영역)에는 쓰기 불가', (await c.write(S, { path: path.join(ar, 'x.txt'), content: 'x' })).ok === false);
   const logTxt = fs.readFileSync(path.join(ar, 'approvals-log.jsonl'), 'utf8');
   ok('활동 기록에 done/needs_approval/confirmed 기록', /"outcome":"done"/.test(logTxt) && /"outcome":"needs_approval"/.test(logTxt) && /"outcome":"confirmed"/.test(logTxt));
   const cb = createCore({ allowRoots: ['*'], denyDefaults: false, denyRoots: [path.join(wr, 'blocked')], dataDir: path.join(tmp, 'adata2') });
-  ok('금지 폴더는 쓰기·읽기·복사 모두 거부', cb.write(S, { path: path.join(wr, 'blocked', 'z.txt'), content: 'z' }).ok === false && cb.read(S, { path: w(path.join(wr, 'blocked', 's.txt'), 's') }).ok === false && cb.copy(S, { src: cpSrc, dst: path.join(wr, 'blocked', 'c.txt') }).ok === false);
+  ok('금지 폴더는 쓰기·읽기·복사 모두 거부', (await cb.write(S, { path: path.join(wr, 'blocked', 'z.txt'), content: 'z' })).ok === false && cb.read(S, { path: w(path.join(wr, 'blocked', 's.txt'), 's') }).ok === false && cb.copy(S, { src: cpSrc, dst: path.join(wr, 'blocked', 'c.txt') }).ok === false);
 }
 
 

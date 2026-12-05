@@ -1,12 +1,12 @@
 // hubrun tests: picks the committed core, starts the real core in HTTP mode with the per-PC key, relay is started next to it.
 import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
-import { pickCore, startHub, takeLock, releaseLock, ownFiles, LOCK_FRESH_MS } from '../hubrun.mjs';
+import { pickCore, pickTarget, startHub, takeLock, releaseLock, ownFiles, LOCK_FRESH_MS } from '../hubrun.mjs';
 let pass = 0; let fail = 0;
 const ok = (n, c, x = '') => { if (c) { pass++; console.log('  ok  ' + n); } else { fail++; console.log('  FAIL ' + n + ' ' + (x ? JSON.stringify(x) : '')); } };
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-'));
 const local = path.join(tmp, 'local'); const hub = path.join(local, 'hub');
 fs.mkdirSync(path.join(local, 'app', 'mcp'), { recursive: true }); fs.mkdirSync(hub, { recursive: true });
-for (const f of ['server.mjs', 'core.mjs', 'http.mjs', 'notify.mjs']) fs.copyFileSync(path.join('mcp', f), path.join(local, 'app', 'mcp', f));
+for (const f of ['server.mjs', 'core.mjs', 'http.mjs', 'notify.mjs', 'recycle.mjs']) fs.copyFileSync(path.join('mcp', f), path.join(local, 'app', 'mcp', f));
 fs.writeFileSync(path.join(local, 'app', 'mcp', 'package.json'), '{"type":"module"}');
 fs.writeFileSync(path.join(local, 'commander.config.json'), JSON.stringify({ allowRoots: [tmp], denyRoots: [], dataDir: path.join(local, 'data') }));
 
@@ -51,7 +51,7 @@ h.stop(); await new Promise((r) => setTimeout(r, 300));
 console.log('[4] 코어 업데이트를 따라가기');
 {
   const v = path.join(local, 'core', 'versions', '0.9.1', 'mcp'); fs.mkdirSync(v, { recursive: true });
-  for (const f of ['server.mjs', 'core.mjs', 'http.mjs', 'notify.mjs']) fs.copyFileSync(path.join('mcp', f), path.join(v, f));
+  for (const f of ['server.mjs', 'core.mjs', 'http.mjs', 'notify.mjs', 'recycle.mjs']) fs.copyFileSync(path.join('mcp', f), path.join(v, f));
   fs.writeFileSync(path.join(v, 'package.json'), '{"type":"module"}');
   const lg = []; const h2 = startHub({ here: hub, localHome: local, log: (m) => lg.push(m), relay: () => ({ stop() {} }), watchMs: 300 });
   await new Promise((r) => setTimeout(r, 1200));
@@ -62,6 +62,49 @@ console.log('[4] 코어 업데이트를 따라가기');
   const g2 = await call(key);
   ok('다시 시작한 코어도 응답', g2.status === 200);
   h2.stop(); await new Promise((r) => setTimeout(r, 300));
+}
+
+console.log('[5] Claude 앱이 꺼져 있어도 허브가 시험 중 코어를 확정 / 되돌림 (0.8.8)');
+{
+  fs.copyFileSync(path.join('portable', 'updater.mjs'), path.join(local, 'updater.mjs'));
+  const mk = (ver, broken) => {
+    const v = path.join(local, 'core', 'versions', ver, 'mcp'); fs.mkdirSync(v, { recursive: true });
+    for (const f of ['server.mjs', 'core.mjs', 'http.mjs', 'notify.mjs', 'recycle.mjs']) fs.copyFileSync(path.join('mcp', f), path.join(v, f));
+    fs.writeFileSync(path.join(v, 'package.json'), '{"type":"module"}');
+    if (broken) fs.writeFileSync(path.join(v, 'server.mjs'), 'process.exit(3)\n');
+  };
+  const st = () => JSON.parse(fs.readFileSync(path.join(local, 'core', 'state.json'), 'utf8'));
+  // good pending core
+  mk('0.9.2', false);
+  fs.writeFileSync(path.join(local, 'core', 'state.json'), JSON.stringify({ current: '0.9.1', previous: null, pending: '0.9.2', bad: [] }));
+  ok('대상 선택: 시험 중 코어', pickTarget(local).probation === true && pickTarget(local).ver === '0.9.2');
+  let lg = []; let h3 = startHub({ here: hub, localHome: local, log: (m) => lg.push(m), relay: () => ({ stop() {} }), watchMs: 300, healthMs: 4000, commitMs: 2500 });
+  await new Promise((r) => setTimeout(r, 6000));
+  ok('정상 코어는 확정', st().current === '0.9.2' && st().pending === null && st().previous === '0.9.1', st());
+  ok('확정 기록', lg.some((m) => m.includes('0.9.2 confirmed')), lg);
+  ok('확정 뒤에도 응답', (await call(key).catch(() => ({ status: 0 }))).status === 200, lg);
+  h3.stop(); await new Promise((r) => setTimeout(r, 300));
+  // broken pending core
+  mk('0.9.3', true);
+  fs.writeFileSync(path.join(local, 'core', 'state.json'), JSON.stringify({ current: '0.9.2', previous: '0.9.1', pending: '0.9.3', bad: [] }));
+  lg = []; h3 = startHub({ here: hub, localHome: local, log: (m) => lg.push(m), relay: () => ({ stop() {} }), watchMs: 300, healthMs: 4000, commitMs: 2500 });
+  await new Promise((r) => setTimeout(r, 6000));
+  ok('고장 난 코어는 bad로, 확정 코어 유지', st().current === '0.9.2' && st().pending === null && st().bad.includes('0.9.3'), st());
+  ok('확정 코어로 다시 시작해 응답', (await call(key).catch(() => ({ status: 0 }))).status === 200 && lg.some((m) => m.includes('ROLLBACK')), lg);
+  h3.stop(); await new Promise((r) => setTimeout(r, 300));
+  // the other side (Claude app launcher) already decided: the hub leaves it alone
+  const u = await import('../updater.mjs');
+  fs.writeFileSync(path.join(local, 'core', 'state.json'), JSON.stringify({ current: '0.9.2', previous: '0.9.1', pending: null, bad: [] }));
+  ok('이미 확정된 것은 다시 확정 안 함', u.commitCore(local, '0.9.2') === false && st().previous === '0.9.1');
+  ok('이미 확정된 것을 bad로 못 바꿈', u.markBadCore(local, '0.9.2') === false && !st().bad.includes('0.9.2'));
+  fs.writeFileSync(path.join(local, 'core', 'state.json'), JSON.stringify({ current: '0.9.2', pending: null, bad: ['0.9.3'] }));
+  ok('bad 코어는 시험 대상 아님', pickTarget(local).probation === false);
+  mk('0.9.4', false);
+  fs.writeFileSync(path.join(local, 'core', 'state.json'), JSON.stringify({ current: '0.9.2', pending: '0.9.4', bad: [] }));
+  fs.writeFileSync(path.join(local, 'updater.mjs'), 'export const SHELL_VERSION = "0.4.1";\n'); // old shell: cannot decide
+  ok('옛 셸(결정 기능 없음)에서는 허브가 시험하지 않음(무한 재시작 방지)', pickTarget(local).probation === false);
+  fs.copyFileSync(path.join('portable', 'updater.mjs'), path.join(local, 'updater.mjs'));
+  ok('새 셸이면 시험', pickTarget(local).probation === true);
 }
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(`\n결과: 통과 ${pass} / 실패 ${fail}`);

@@ -8,7 +8,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { loadState, saveState } from './updater.mjs';
+import { loadState, commitCore, markBadCore, pruneCores } from './updater.mjs';
 
 const here = process.env.COMMANDER_HOME || path.dirname(fileURLToPath(import.meta.url));
 const cfgPath = process.env.COMMANDER_CONFIG || path.join(here, 'commander.config.json');
@@ -28,12 +28,13 @@ function pick() {
   if (st.current && fs.existsSync(coreFile(st.current))) return { ver: st.current, probation: false, file: coreFile(st.current) };
   return { ver: null, probation: false, file: builtin };
 }
-function prune(st) {
-  const keep = new Set([st.current, st.previous, st.pending].filter(Boolean));
-  try { for (const n of fs.readdirSync(path.join(here, 'core', 'versions'))) if (!keep.has(n)) fs.rmSync(path.join(here, 'core', 'versions', n), { recursive: true, force: true }); } catch {}
+function commit(v) {
+  if (commitCore(here, v)) log(`core ${v}: confirmed, now current`);
+  else if (loadState(here).current === v) log(`core ${v}: already confirmed by the hub runner`);
+  else { log(`core ${v}: the hub runner rejected it meanwhile, switching back`); if (child && child.ver === v) { try { child.c.kill(); } catch {} } }
+  pruneCores(here);
 }
-function commit(v) { const st = loadState(here); if (st.pending === v) st.pending = null; if (st.current !== v) { st.previous = st.current; st.current = v; } saveState(here, st); log(`core ${v}: confirmed, now current`); prune(st); }
-function markBad(v, why) { const st = loadState(here); if (!st.bad.includes(v)) st.bad.push(v); if (st.pending === v) st.pending = null; saveState(here, st); log(`core ${v}: ROLLBACK (${why})`); prune(st); }
+function markBad(v, why) { if (markBadCore(here, v)) log(`core ${v}: ROLLBACK (${why})`); else log(`core ${v}: probation failed (${why}) but it was already decided elsewhere`); pruneCores(here); }
 
 // ---- client side state (what a restarted child needs to be brought up to date) ----
 const handshake = [];          // initialize + notifications/initialized lines, replayed to a new child

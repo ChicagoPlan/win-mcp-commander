@@ -2,7 +2,7 @@
 # Builds dist/Win_MCP_Commander_local_<version>.zip (Claude Desktop stdio edition; no keys, no tunnel).
 set -e
 cd "$(dirname "$0")/.."
-VER=${1:-v0.9.14}
+VER=${1:-v0.9.15}
 OUT=dist_local/Win_MCP_Commander
 REV=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
 # mark builds made from uncommitted changes, so the banner never points at the wrong commit

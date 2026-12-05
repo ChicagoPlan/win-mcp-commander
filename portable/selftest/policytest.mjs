@@ -35,7 +35,7 @@ check('relative path rejected', c.list({ path: 'open' }).ok === false);
 check('.. bypass rejected', c.list({ path: path.join(open, '..', 'secret') }).ok === false);
 check('drive root cannot be trashed/moved', c._strictUnder(drive) === false);
 check('parent of a protected folder cannot be trashed/moved', c._strictUnder(work) === false);
-check('plain folder trash needs confirmation', c.trash('t', { path: open, confirmed: false }).ok === false);
+check('plain folder trash needs confirmation', (await c.trash('t', { path: open, confirmed: false })).ok === false);
 if (isWin) {
   const sys = process.env.SystemRoot || 'C:\\Windows';
   check('system folder blocked, different case', c._isProtected(sys.toUpperCase()) === true && c._isProtected(sys.toLowerCase()) === true);

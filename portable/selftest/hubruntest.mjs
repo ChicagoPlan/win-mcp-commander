@@ -6,7 +6,7 @@ const ok = (n, c, x = '') => { if (c) { pass++; console.log('  ok  ' + n); } els
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-'));
 const local = path.join(tmp, 'local'); const hub = path.join(local, 'hub');
 fs.mkdirSync(path.join(local, 'app', 'mcp'), { recursive: true }); fs.mkdirSync(hub, { recursive: true });
-for (const f of ['server.mjs', 'core.mjs', 'http.mjs', 'notify.mjs', 'recycle.mjs']) fs.copyFileSync(path.join('mcp', f), path.join(local, 'app', 'mcp', f));
+for (const f of ['server.mjs', 'core.mjs', 'http.mjs', 'notify.mjs', 'announce.mjs', 'prochelper.mjs', 'recycle.mjs']) fs.copyFileSync(path.join('mcp', f), path.join(local, 'app', 'mcp', f));
 fs.writeFileSync(path.join(local, 'app', 'mcp', 'package.json'), '{"type":"module"}');
 fs.writeFileSync(path.join(local, 'commander.config.json'), JSON.stringify({ allowRoots: [tmp], denyRoots: [], dataDir: path.join(local, 'data') }));
 
@@ -51,7 +51,7 @@ h.stop(); await new Promise((r) => setTimeout(r, 300));
 console.log('[4] 코어 업데이트를 따라가기');
 {
   const v = path.join(local, 'core', 'versions', '0.9.1', 'mcp'); fs.mkdirSync(v, { recursive: true });
-  for (const f of ['server.mjs', 'core.mjs', 'http.mjs', 'notify.mjs', 'recycle.mjs']) fs.copyFileSync(path.join('mcp', f), path.join(v, f));
+  for (const f of ['server.mjs', 'core.mjs', 'http.mjs', 'notify.mjs', 'announce.mjs', 'prochelper.mjs', 'recycle.mjs']) fs.copyFileSync(path.join('mcp', f), path.join(v, f));
   fs.writeFileSync(path.join(v, 'package.json'), '{"type":"module"}');
   const lg = []; const h2 = startHub({ here: hub, localHome: local, log: (m) => lg.push(m), relay: () => ({ stop() {} }), watchMs: 300 });
   await new Promise((r) => setTimeout(r, 1200));
@@ -69,7 +69,7 @@ console.log('[5] Claude 앱이 꺼져 있어도 허브가 시험 중 코어를 �
   fs.copyFileSync(path.join('portable', 'updater.mjs'), path.join(local, 'updater.mjs'));
   const mk = (ver, broken) => {
     const v = path.join(local, 'core', 'versions', ver, 'mcp'); fs.mkdirSync(v, { recursive: true });
-    for (const f of ['server.mjs', 'core.mjs', 'http.mjs', 'notify.mjs', 'recycle.mjs']) fs.copyFileSync(path.join('mcp', f), path.join(v, f));
+    for (const f of ['server.mjs', 'core.mjs', 'http.mjs', 'notify.mjs', 'announce.mjs', 'prochelper.mjs', 'recycle.mjs']) fs.copyFileSync(path.join('mcp', f), path.join(v, f));
     fs.writeFileSync(path.join(v, 'package.json'), '{"type":"module"}');
     if (broken) fs.writeFileSync(path.join(v, 'server.mjs'), 'process.exit(3)\n');
   };

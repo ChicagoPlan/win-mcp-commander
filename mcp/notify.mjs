@@ -28,10 +28,16 @@ function redact(msg, secrets) {
   return s.slice(0, 300);
 }
 
-async function post(fetchFn, url, init, secrets) {
+async function post(fetchFn, url, init, secrets, wantJson = false) {
   try {
-    const r = await fetchFn(url, { ...init, signal: AbortSignal.timeout(TIMEOUT_MS) });
+    let r = await fetchFn(url, { ...init, signal: AbortSignal.timeout(TIMEOUT_MS) });
+    if (r.status === 429) { // too many messages: wait the time the service asks (at most 5 s), try once more
+      let wait = 1; try { const j = await r.json(); wait = Number(j && j.parameters && j.parameters.retry_after) || 1; } catch { /* default */ }
+      await new Promise((res) => setTimeout(res, Math.min(Math.max(wait, 1), 5) * (init.retryScale || 1000)));
+      r = await fetchFn(url, { ...init, signal: AbortSignal.timeout(TIMEOUT_MS) });
+    }
     if (!r.ok) return { ok: false, error: 'service answered HTTP ' + r.status };
+    if (wantJson) { let j = null; try { j = await r.json(); } catch { /* answer was not JSON */ } return { ok: true, json: j }; }
     return { ok: true };
   } catch (e) {
     return { ok: false, error: redact(e && e.message, secrets) };
@@ -67,7 +73,8 @@ export function createNotifier(cfgNotify, deps = {}) {
     return out;
   }
 
-  // send(text, { title }) -> { ok, type, error? }. Never throws.
+  // send(text, { title, replyTo }) -> { ok, type, message_id?, error? }. Never throws.
+  // replyTo: a message_id returned by an earlier send (Telegram only): the new message is posted as a reply to it.
   async function send(text, opt = {}) {
     const c = getCfg();
     if (!c || !c.type) return { ok: false, type: 'none', error: 'notifications are not configured (add a "notify" section to the config)' };
@@ -93,8 +100,11 @@ export function createNotifier(cfgNotify, deps = {}) {
       if (c.type === 'telegram') {
         const token = readSecret(c.token, c.token_file);
         if (!token || !c.chat_id) return { ok: false, type: 'telegram', error: 'telegram needs a token (token or token_file) and "chat_id"' };
-        const r = await post(fetchFn, 'https://api.telegram.org/bot' + token + '/sendMessage', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chat_id: String(c.chat_id), text: title + '\n' + body }) }, [token]);
-        return { type: 'telegram', ...r };
+        const payload = { chat_id: String(c.chat_id), text: title + '\n' + body };
+        if (opt.replyTo) payload.reply_parameters = { message_id: Number(opt.replyTo), allow_sending_without_reply: true };
+        const r = await post(fetchFn, 'https://api.telegram.org/bot' + token + '/sendMessage', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }, [token], true);
+        const mid = r.json && r.json.result && r.json.result.message_id;
+        return { type: 'telegram', ok: r.ok, ...(r.ok ? {} : { error: r.error }), ...(mid ? { message_id: mid } : {}) };
       }
       return { ok: false, type: String(c.type), error: 'unknown notify type (use ' + TYPES.join(', ') + ')' };
     } catch (e) {
@@ -102,5 +112,17 @@ export function createNotifier(cfgNotify, deps = {}) {
     }
   }
 
-  return { send, describe };
+  // edit(messageId, text, { title }) -> { ok, type, error? }. Telegram only: rewrites a message this bot already sent
+  // (used to turn "시작 전" into "끝" in place, so unfinished work is visible at a glance). Never throws.
+  async function edit(messageId, text, opt = {}) {
+    const c = getCfg();
+    if (!c || c.type !== 'telegram') return { ok: false, type: String((c && c.type) || 'none'), error: 'editing a sent message works with Telegram only' };
+    const token = readSecret(c.token, c.token_file);
+    if (!token || !c.chat_id || !messageId) return { ok: false, type: 'telegram', error: 'telegram needs a token, "chat_id" and the message id' };
+    const title = clip(opt.title || '윈커맨더 알림');
+    const r = await post(fetchFn, 'https://api.telegram.org/bot' + token + '/editMessageText', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chat_id: String(c.chat_id), message_id: Number(messageId), text: title + '\n' + clip(text) }) }, [token]);
+    return { type: 'telegram', ...r };
+  }
+
+  return { send, edit, describe };
 }

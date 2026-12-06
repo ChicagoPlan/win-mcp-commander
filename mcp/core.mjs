@@ -7,6 +7,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { createNotifier } from './notify.mjs';
+import { createProcHelper, treeFrom, procsFrom } from './prochelper.mjs';
+import { createAnnouncer, deviceName, classOf } from './announce.mjs';
 import { winRecycle, winIsCloudDrive } from './recycle.mjs';
 
 const isWin = process.platform === 'win32';
@@ -26,21 +28,11 @@ const parseJson = (s) => { try { const v = JSON.parse(s); return Array.isArray(v
 
 export const winPlatform = {
   name: 'win32',
-  tree(pid) {
-    const rows = parseJson(ps('Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId | ConvertTo-Json -Compress'));
-    const out = [pid];
-    for (let i = 0; i < out.length; i++) for (const r of rows) if (r.ParentProcessId === out[i] && !out.includes(r.ProcessId)) out.push(r.ProcessId);
-    return out;
-  },
-  procs(pids, names = []) {
-    const q = (n) => "'" + String(n).replace(/'/g, "''") + "'";
-    const parts = [];
-    if (pids.length) parts.push(`$l+=Get-Process -Id ${pids.join(',')} -ErrorAction SilentlyContinue`);
-    if (names.length) parts.push(`$l+=Get-Process -Name ${names.map(q).join(',')} -ErrorAction SilentlyContinue`);
-    if (!parts.length) return [];
-    const script = `$l=@(); ${parts.join('; ')}; $l | ForEach-Object { $r=$true; try{ if($_.MainWindowHandle -ne 0){$r=[bool]$_.Responding} }catch{}; $c=0; try{$c=$_.TotalProcessorTime.TotalSeconds}catch{}; $s=''; try{$s=$_.StartTime.ToString('o')}catch{}; [pscustomobject]@{pid=$_.Id;name=$_.ProcessName;title=[string]$_.MainWindowTitle;responding=$r;cpu=$c;start=$s} } | ConvertTo-Json -Compress`;
-    return parseJson(ps(script));
-  },
+  // Process checks read a snapshot kept by ONE resident hidden PowerShell (prochelper.mjs). It runs only while a job runs.
+  // No snapshot yet means nothing is returned: checking never starts a new PowerShell.
+  sampler: createProcHelper(),
+  tree(pid) { return treeFrom(this.sampler.latest(), pid); },
+  procs(pids, names = []) { return procsFrom(this.sampler.latest(), pids, names); },
   killTree(pids) {
     const killed = [];
     for (const pid of [...pids].reverse()) {
@@ -188,6 +180,9 @@ export function createCore(cfg) {
   let allowAll = true; let allowRoots = []; let denyAll = [];
   let notifyCfg = cfg.notify;
   const notifier = cfg.notifier || createNotifier(() => notifyCfg);
+  // Pre-notice for work the owner cannot see (see announce.mjs). Only used through guard(); direct calls behave as before.
+  const device = deviceName({ cfg });
+  const announcer = createAnnouncer({ notifier, device, enabled: () => cfg.announce !== false && !!(notifier.describe() || {}).enabled });
   function applyPolicy(c) {
     notifyCfg = c.notify;
     const rawAllow = Array.isArray(c.allowRoots) && c.allowRoots.length ? c.allowRoots : ['*'];
@@ -277,6 +272,7 @@ export function createCore(cfg) {
     job.known.add(job.child.pid);
     job.child.on('error', (e) => finish(job, null, 'error: ' + e.message));
     job.child.on('exit', (code, signal) => finish(job, code, signal));
+    if (platform.sampler) { platform.sampler.acquire(); job.sampling = true; }
     job.sampler = setInterval(() => { sample(job); checkBlocked(job); }, sampleMs);
     job.sampler.unref();
     job.timer = setTimeout(() => { job.timedOut = true; }, job.timeoutSec * 1000); // when the time limit passes, only mark it; do not kill
@@ -290,6 +286,7 @@ export function createCore(cfg) {
     job.exitCode = code;
     job.signal = signal || '';
     if (job.sampler) clearInterval(job.sampler);
+    if (job.sampling) { job.sampling = false; try { platform.sampler.release(); } catch { /* ignore */ } }
     if (job.timer) clearTimeout(job.timer);
     job.state = job.killed ? 'killed' : (typeof signal === 'string' && signal.includes('error') ? 'error' : 'done');
     if (job.watchDir && underRoot(job.watchDir) && fs.existsSync(job.watchDir)) {
@@ -297,7 +294,11 @@ export function createCore(cfg) {
     }
     try { fs.writeFileSync(path.join(dataDir, 'results', job.id, 'result.json'), JSON.stringify(summary(job), null, 2)); } catch { /* ignore */ }
     release(job);
-    if (job.notifyMode === 'finish' || job.notifyMode === 'both') {
+    if (job.pair) {
+      const ok = job.state === 'done' && job.exitCode === 0;
+      const what = job.killed ? '강제 종료됨' : (job.state === 'error' ? '실행 오류' : (ok ? '정상 종료' : '오류로 종료(종료 코드 ' + job.exitCode + ')'));
+      announcer.end(job.pair, { ok, what }).catch(() => {});
+    } else if (job.notifyMode === 'finish' || job.notifyMode === 'both') {
       const ok = job.state === 'done' && job.exitCode === 0;
       const what = job.killed ? '강제 종료됨' : (job.state === 'error' ? '실행 오류' : (ok ? '정상 종료' : '오류로 종료(종료 코드 ' + job.exitCode + ')'));
       const secs = Math.round((job.endedAt.getTime() - (job.startedAt || job.createdAt).getTime()) / 1000);
@@ -307,7 +308,7 @@ export function createCore(cfg) {
 
   // Blocked-job alert: about once a minute, judge the job; send one alert when it looks stuck (never repeated for the same job).
   function checkBlocked(job) {
-    if (job.blockedSent || (job.notifyMode !== 'blocked' && job.notifyMode !== 'both')) return;
+    if (job.blockedSent || (!job.pair && job.notifyMode !== 'blocked' && job.notifyMode !== 'both')) return;
     job.ticks += 1;
     if (job.ticks % Math.max(1, Math.round(blockedCheckMs / sampleMs)) !== 0) return;
     let v = '';
@@ -316,7 +317,8 @@ export function createCore(cfg) {
       job.blockedSent = true;
       const why = /not responding/.test(v) ? '프로그램이 응답하지 않음' : (/dialog/.test(v) ? '창이 확인을 기다리는 듯함' : '진행이 멈춘 듯함');
       const secs = Math.round((Date.now() - (job.startedAt || job.createdAt).getTime()) / 1000);
-      notifier.send(`${job.label || job.session} · ${why} · ${durKo(secs)} 경과`, { title: '작업 확인 필요' }).catch(() => {});
+      if (job.pair) announcer.blocked(job.pair, why).catch(() => {});
+      else notifier.send(`${job.label || job.session} · ${why} · ${durKo(secs)} 경과`, { title: '작업 확인 필요' }).catch(() => {});
     }
   }
 
@@ -342,6 +344,7 @@ export function createCore(cfg) {
     try {
       for (const p of platform.tree(job.child.pid)) job.known.add(p);
       const rows = platform.procs([...job.known], job.watchProcs);
+      if (platform.sampler && !rows.length) return; // no snapshot yet: do not record a false zero
       job.samples.push({ t: Date.now(), cpu: rows.reduce((a, r) => a + (Number(r.cpu) || 0), 0) });
       if (job.samples.length > 240) job.samples.shift();
     } catch { /* sampling failed: ignore */ }
@@ -415,11 +418,12 @@ export function createCore(cfg) {
     const job = {
       id, session, script, args: a.args || '', lock: a.lock || '', timeoutSec: a.timeout_sec || 1800, stallSec: a.stall_sec || 0,
       notifyMode: ['finish', 'blocked', 'both'].includes(a.notify) ? a.notify : 'none', blockedSent: false, ticks: 0,
-      label: String(a.label || '').replace(/[\r\n]+/g, ' ').slice(0, 40),
+      label: String(a.label || '').replace(/[\r\n]+/g, ' ').slice(0, 40), pair: a._pair || null,
       logfile: a.logfile || '', watchDir: a.watch_dir || '', watchProcs: Array.isArray(a.watch_procs) ? a.watch_procs : [],
       state: 'queued', createdAt: new Date(), samples: [], known: new Set(), killed: false, timedOut: false,
     };
     jobs.set(id, job);
+    if (job.pair) job.pair.jobStarted = true;
     if (job.lock) acquire(job); else start(job);
     const L = job.lock ? locks.get(job.lock) : null;
     return { ok: true, job_id: id, state: job.state, waiting_for: job.state === 'queued' && L ? L.holder : '' };
@@ -735,5 +739,26 @@ export function createCore(cfg) {
     return notifier.send(text, { title: a.title });
   }
 
-  return { run, notify, waitResult, status, jobList, kill, screenshot, trash, move, rename, list, tail, write, read, copy, mkdir, _underRoot: underRoot, _strictUnder: strictUnder, _isProtected: isProtected, reloadPolicy: applyPolicy };
+  // guard(): runs one tool call with the pre-notice rule. Reads are silent; changing tools stop when the start notice
+  // cannot be sent; the screenshot tool goes on and says so in its answer.
+  const CONFIRM_TOOLS = new Set(['commander_trash', 'commander_move', 'commander_rename', 'commander_kill']);
+  async function guard(session, tool, a, fn) {
+    a = a || {}; delete a._pair;
+    const cls = classOf(tool);
+    if (cls === 'silent' || !session || (CONFIRM_TOOLS.has(tool) && a.confirmed !== true)) return fn();
+    const b = await announcer.begin(session, tool, a);
+    if (!b.enforce) return fn();
+    if (!b.ok) {
+      if (cls === 'mutate') return rej('시작 전 알림을 보내지 못해 실행하지 않았습니다(' + b.error + '). 알림 설정을 확인하세요.');
+      const r = await fn(); if (r && typeof r === 'object') r.notice = '시작 전 알림을 보내지 못했습니다(' + b.error + ')'; return r;
+    }
+    if (tool === 'commander_run') a._pair = b.pair;
+    let r;
+    try { r = await fn(); } catch (e) { await announcer.end(b.pair, { ok: false, what: '실패' }).catch(() => {}); throw e; }
+    if (tool === 'commander_run') { if (!b.pair.jobStarted) await announcer.end(b.pair, { ok: false, what: '실행하지 못함' }).catch(() => {}); }
+    else await announcer.end(b.pair, { ok: !(r && r.ok === false), what: r && r.ok === false ? '실패' : '정상 종료' }).catch(() => {});
+    return r;
+  }
+
+  return { guard, deviceName: device, run, notify, waitResult, status, jobList, kill, screenshot, trash, move, rename, list, tail, write, read, copy, mkdir, _underRoot: underRoot, _strictUnder: strictUnder, _isProtected: isProtected, reloadPolicy: applyPolicy };
 }

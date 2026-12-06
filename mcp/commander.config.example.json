@@ -3,5 +3,8 @@
   "denyRoots": [],
   "denyDefaults": true,
   "dataDir": "C:\\AI\\Win_MCP_Commander\\data",
-  "notify": { "type": "toast" }
+  "notify": { "type": "toast" },
+  "_comment_deviceName": "Optional. Name shown in notices. Default: the id in hub/hub.device, else the host name. announce:false turns the pre-notice off.",
+  "deviceName": "",
+  "announce": true
 }

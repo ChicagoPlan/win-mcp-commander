@@ -25,6 +25,8 @@ const uiBundle = () => makeUi(opt('--ui-version'));
 const files = {
   'mcp/core.mjs': fs.readFileSync(path.join(src, 'core.mjs')),
   'mcp/notify.mjs': fs.readFileSync(path.join(src, 'notify.mjs')),
+  'mcp/announce.mjs': fs.readFileSync(path.join(src, 'announce.mjs')),
+  'mcp/prochelper.mjs': fs.readFileSync(path.join(src, 'prochelper.mjs')),
   'mcp/recycle.mjs': fs.readFileSync(path.join(src, 'recycle.mjs')),
   'mcp/http.mjs': fs.readFileSync(path.join(src, 'http.mjs')),
   'mcp/server.mjs': fs.readFileSync(path.join(src, 'server.mjs')),

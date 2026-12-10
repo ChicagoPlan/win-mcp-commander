@@ -4,13 +4,13 @@ import { spawn } from 'node:child_process'; import readline from 'node:readline'
 const root = path.resolve(new URL('../..', import.meta.url).pathname);
 const H = fs.mkdtempSync(path.join(os.tmpdir(), 'wmcl-'));
 fs.mkdirSync(path.join(H, 'app/mcp'), { recursive: true });
-for (const f of ['server.mjs', 'core.mjs', 'http.mjs', 'notify.mjs', 'announce.mjs', 'prochelper.mjs', 'recycle.mjs']) fs.copyFileSync(path.join(root, 'mcp', f), path.join(H, 'app/mcp', f));
+for (const f of ['server.mjs', 'core.mjs', 'http.mjs', 'notify.mjs', 'announce.mjs', 'prochelper.mjs', 'recycle.mjs', 'secrets.mjs']) fs.copyFileSync(path.join(root, 'mcp', f), path.join(H, 'app/mcp', f));
 fs.writeFileSync(path.join(H, 'app/mcp/package.json'), '{"type":"module"}');
 fs.copyFileSync(path.join(root, 'portable/run_local.mjs'), path.join(H, 'run_local.mjs'));
 fs.copyFileSync(path.join(root, 'portable/updater.mjs'), path.join(H, 'updater.mjs'));
 fs.writeFileSync(path.join(H, 'commander.config.json'), JSON.stringify({ allowRoots: ['*'], denyDefaults: false, dataDir: path.join(H, 'data') }));
 const stage = (v, good) => { const d = path.join(H, 'core/versions', v, 'mcp'); fs.mkdirSync(d, { recursive: true });
-  if (good) { for (const f of ['server.mjs', 'core.mjs', 'http.mjs', 'notify.mjs', 'announce.mjs', 'prochelper.mjs', 'recycle.mjs']) fs.copyFileSync(path.join(root, 'mcp', f), path.join(d, f)); fs.writeFileSync(path.join(d, 'package.json'), '{"type":"module"}'); }
+  if (good) { for (const f of ['server.mjs', 'core.mjs', 'http.mjs', 'notify.mjs', 'announce.mjs', 'prochelper.mjs', 'recycle.mjs', 'secrets.mjs']) fs.copyFileSync(path.join(root, 'mcp', f), path.join(d, f)); fs.writeFileSync(path.join(d, 'package.json'), '{"type":"module"}'); }
   else fs.writeFileSync(path.join(d, 'server.mjs'), 'process.exit(3)\n'); };
 const setState = (o) => fs.writeFileSync(path.join(H, 'core/state.json'), JSON.stringify({ current: null, previous: null, pending: null, bad: [], ...o }));
 const st = () => JSON.parse(fs.readFileSync(path.join(H, 'core/state.json'), 'utf8'));

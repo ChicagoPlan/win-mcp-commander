@@ -15,6 +15,7 @@ export const durKo = (s) => { s = Math.max(0, Math.round(Number(s) || 0)); if (s
 export const CLASS = {
   commander_run: 'mutate', commander_write: 'mutate', commander_copy: 'mutate', commander_mkdir: 'mutate',
   commander_move: 'mutate', commander_trash: 'mutate', commander_rename: 'mutate', commander_kill: 'mutate',
+  commander_secret_put: 'mutate',
   commander_screenshot: 'observe',
 };
 export const classOf = (tool) => CLASS[tool] || 'silent';
@@ -22,6 +23,7 @@ export const classOf = (tool) => CLASS[tool] || 'silent';
 const KIND = {
   commander_run: '스크립트 실행', commander_write: '파일 쓰기', commander_copy: '복사', commander_mkdir: '폴더 만들기',
   commander_move: '이동', commander_trash: '휴지통으로 삭제', commander_rename: '이름 바꾸기', commander_kill: '강제 종료',
+  commander_secret_put: '비밀값 넣기',
   commander_screenshot: '화면 캡처',
 };
 
@@ -40,6 +42,7 @@ export function subjectOf(tool, a) {
   if (tool === 'commander_trash') return Array.isArray(a.paths) && a.paths.length > 1 ? a.paths.length + '개 항목' : base(a.path || (a.paths && a.paths[0]));
   if (tool === 'commander_copy' || tool === 'commander_move') return base(a.src);
   if (tool === 'commander_kill') return '작업 ' + oneLine(a.job_id, 20);
+  if (tool === 'commander_secret_put') return oneLine(a.name, 40);
   return '';
 }
 

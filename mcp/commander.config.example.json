@@ -6,5 +6,10 @@
   "notify": { "type": "toast" },
   "_comment_deviceName": "Optional. Name shown in notices. Default: the id in hub/hub.device, else the host name. announce:false turns the pre-notice off.",
   "deviceName": "",
-  "announce": true
+  "announce": true,
+  "_comment_secrets": "Optional. commander_secret_put (put secrets without anyone seeing them). wranglerDir: folder whose node_modules has wrangler (default %LOCALAPPDATA%\\chplan_wrangler_r2). ssh: ssh program (default Windows OpenSSH). sshTargets: named servers so a call can say {type:'ssh', target:'sv001'}.",
+  "secrets": {
+    "wranglerDir": "",
+    "sshTargets": { "sv001": { "host": "192.168.0.10", "user": "commander", "identity_file": "C:\\Users\\me\\.ssh\\id_ed25519", "dir": "/srv/keys" } }
+  }
 }

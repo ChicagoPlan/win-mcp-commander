@@ -10,6 +10,7 @@ import { createNotifier } from './notify.mjs';
 import { createProcHelper, treeFrom, procsFrom } from './prochelper.mjs';
 import { createAnnouncer, deviceName, classOf } from './announce.mjs';
 import { winRecycle, winIsCloudDrive } from './recycle.mjs';
+import { createSecrets } from './secrets.mjs';
 
 const isWin = process.platform === 'win32';
 const norm = (p) => (isWin ? p.toLowerCase() : p);
@@ -179,12 +180,14 @@ export function createCore(cfg) {
   // Policy (allow/deny lists) can be reloaded while running: reloadPolicy(newCfg) keeps running jobs untouched.
   let allowAll = true; let allowRoots = []; let denyAll = [];
   let notifyCfg = cfg.notify;
+  let secretsCfg = cfg.secrets || {};
   const notifier = cfg.notifier || createNotifier(() => notifyCfg);
   // Pre-notice for work the owner cannot see (see announce.mjs). Only used through guard(); direct calls behave as before.
   const device = deviceName({ cfg });
   const announcer = createAnnouncer({ notifier, device, enabled: () => cfg.announce !== false && !!(notifier.describe() || {}).enabled });
   function applyPolicy(c) {
     notifyCfg = c.notify;
+    secretsCfg = c.secrets || {};
     const rawAllow = Array.isArray(c.allowRoots) && c.allowRoots.length ? c.allowRoots : ['*'];
     allowAll = rawAllow.includes('*');
     allowRoots = allowAll ? [] : rawAllow.map((r) => path.resolve(r));
@@ -228,7 +231,7 @@ export function createCore(cfg) {
   // ---------------- simple policy (v0.8.0)
   // Everything outside the blocked folders is allowed. Only these four actions need the owner's chat confirmation
   // (confirmed=true): trash, move, rename, kill. Every mutating action is written to approvals-log.jsonl.
-  const NEEDS_CONFIRM = new Set(['trash', 'move', 'rename', 'kill']);
+  const NEEDS_CONFIRM = new Set(['trash', 'move', 'rename', 'kill', 'secret_put']);
   const auditPath = path.join(dataDir, 'approvals-log.jsonl');
   function audit(o) {
     try {
@@ -741,7 +744,7 @@ export function createCore(cfg) {
 
   // guard(): runs one tool call with the pre-notice rule. Reads are silent; changing tools stop when the start notice
   // cannot be sent; the screenshot tool goes on and says so in its answer.
-  const CONFIRM_TOOLS = new Set(['commander_trash', 'commander_move', 'commander_rename', 'commander_kill']);
+  const CONFIRM_TOOLS = new Set(['commander_trash', 'commander_move', 'commander_rename', 'commander_kill', 'commander_secret_put']);
   async function guard(session, tool, a, fn) {
     a = a || {}; delete a._pair;
     const cls = classOf(tool);
@@ -760,5 +763,16 @@ export function createCore(cfg) {
     return r;
   }
 
-  return { guard, deviceName: device, run, notify, waitResult, status, jobList, kill, screenshot, trash, move, rename, list, tail, write, read, copy, mkdir, _underRoot: underRoot, _strictUnder: strictUnder, _isProtected: isProtected, reloadPolicy: applyPolicy };
+  // ---------------- secret injector (commander_secret_put, see secrets.mjs). The value never leaves this process's memory
+  // except on the stdin of wrangler / ssh, and is never returned or logged.
+  const secrets = createSecrets({ getCfg: () => secretsCfg, underRoot, audit, ...(cfg.secretsImpl || {}) });
+  async function secretPut(session, a) {
+    if (!session) return rej('session is required');
+    if (!a || a.confirmed !== true) return secrets.put(session, a);
+    const az = authorize(session, 'secret_put', (Array.isArray(a.targets) ? a.targets : []).map((t) => (t && t.type) + ':' + ((t && (t.worker || t.target || t.host || t.dir)) || '')).slice(0, 5), a);
+    if (az.err) return az.err;
+    return secrets.put(session, a);
+  }
+
+  return { guard, deviceName: device, secretPut, run, notify, waitResult, status, jobList, kill, screenshot, trash, move, rename, list, tail, write, read, copy, mkdir, _underRoot: underRoot, _strictUnder: strictUnder, _isProtected: isProtected, reloadPolicy: applyPolicy };
 }

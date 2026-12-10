@@ -179,7 +179,7 @@ srv.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initiali
 rpc(2, 'tools/list', {});
 await until(() => replies.has(2));
 const names = replies.get(2).result.tools.map((x) => x.name);
-ok('도구 15개 노출(복원·휴지통 목록 없음)', names.length === 15 && !names.includes('commander_restore') && !names.includes('commander_trash_list') && names.includes('commander_notify') && names.includes('commander_run') && names.includes('commander_write') && !names.includes('commander_approvals'), names.join());
+ok('도구 16개 노출(복원·휴지통 목록 없음, 비밀값 넣기 포함)', names.length === 16 && names.includes('commander_secret_put') && !names.includes('commander_restore') && !names.includes('commander_trash_list') && names.includes('commander_notify') && names.includes('commander_run') && names.includes('commander_write') && !names.includes('commander_approvals'), names.join());
 ok('모든 도구에 session 필수', replies.get(2).result.tools.filter((x) => x.name !== 'commander_screenshot' || true).every((x) => x.inputSchema.required.includes('session')));
 rpc(3, 'tools/call', { name: 'commander_run', arguments: { session: S, script: sh.hello, args: 'mcp' } });
 await until(() => replies.has(3));

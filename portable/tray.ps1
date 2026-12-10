@@ -1,4 +1,4 @@
-# Win_MCP_Commander - 트레이 아이콘 (작업표시줄 오른쪽 아래). 우클릭 메뉴: 원격접속 / 금지 폴더 설정 / 로그 / 언어 / 종료. 업데이트는 자동(auto_update.mjs)
+# Win_MCP_Commander - 트레이 아이콘 (작업표시줄 오른쪽 아래). 우클릭·좌클릭 메뉴: 원격접속 / 금지 폴더 설정 / 로그 / 언어 / 종료. 업데이트는 자동(auto_update.mjs)
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
@@ -68,6 +68,10 @@ $ni.ContextMenuStrip = $menu
 $openDeny = { Start-Process powershell -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-WindowStyle', 'Hidden', '-File', (Join-Path $here 'protect_folders.ps1')) }
 $mDeny.Add_Click($openDeny)
 $ni.Add_DoubleClick($openDeny)
+# Left click opens the same menu as right click (owner request 2026-12-10). NotifyIcon only does this for right click,
+# so call its internal ShowContextMenu (it also places the menu correctly and closes it when focus moves away).
+$showMenu = [System.Windows.Forms.NotifyIcon].GetMethod('ShowContextMenu', [System.Reflection.BindingFlags]'Instance,NonPublic')
+$ni.Add_MouseUp({ param($s, $e) if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) { try { if ($showMenu) { [void]$showMenu.Invoke($ni, $null) } else { $menu.Show([System.Windows.Forms.Cursor]::Position) } } catch {} } })
 $mLog.Add_Click({ $d = Join-Path $here 'logs'; if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d | Out-Null }; Start-Process explorer.exe $d })
 $mExit.Add_Click({ $ni.Visible = $false; $ni.Dispose(); [System.Windows.Forms.Application]::Exit() })
 [System.Windows.Forms.Application]::Run()

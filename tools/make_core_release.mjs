@@ -28,6 +28,7 @@ const files = {
   'mcp/announce.mjs': fs.readFileSync(path.join(src, 'announce.mjs')),
   'mcp/prochelper.mjs': fs.readFileSync(path.join(src, 'prochelper.mjs')),
   'mcp/recycle.mjs': fs.readFileSync(path.join(src, 'recycle.mjs')),
+  'mcp/secrets.mjs': fs.readFileSync(path.join(src, 'secrets.mjs')),
   'mcp/http.mjs': fs.readFileSync(path.join(src, 'http.mjs')),
   'mcp/server.mjs': fs.readFileSync(path.join(src, 'server.mjs')),
   'mcp/package.json': Buffer.from('{"type":"module"}\n'),
